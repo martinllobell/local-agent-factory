@@ -72,7 +72,7 @@ services:
     mem_limit: 8g
     shm_size: 1g  # Chromium (browser tests) keeps shared memory in /dev/shm; Docker's default 64 MB crashes it
     pids_limit: 1024
-    cpus: 8
+    cpus: ${FACTORY_CPUS:-4}  # Docker refuses to start with more than the machine has
     stdin_open: true
     tty: true
     restart: unless-stopped

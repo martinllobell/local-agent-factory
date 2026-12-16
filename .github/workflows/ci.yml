@@ -1,6 +1,6 @@
 name: CI
 
-# Only what works without a model, Docker or secrets. The container's self-test is run by hand: see CONTRIBUTING.md.
+# Everything that works without a model or secrets, the container's self-test included.
 
 on:
   push:
@@ -43,3 +43,30 @@ jobs:
                    core/bin/attach core/bin/chromium core/bin/entrypoint core/bin/pi-config"
           for f in $scripts; do bash -n "$f"; done
           shellcheck --severity=warning $scripts
+
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      FACTORY_CPUS: "2"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image and bring the factory up, sealed
+        run: |
+          mkdir -p projects docker/secrets
+          # The factory's agent is uid 1000; the runner's user is not.
+          sudo chown 1000:1000 projects
+          docker compose -f docker/compose.yml up -d --build
+      - name: Self-test of the guardrails
+        run: |
+          set -o pipefail
+          docker compose -f docker/compose.yml exec -T factory factory selftest | tee selftest.log
+          if grep -q "^FAIL " selftest.log; then exit 1; fi
+      - name: The sandbox has no way out
+        run: |
+          if docker compose -f docker/compose.yml exec -T factory curl -sS -m 8 https://example.com; then
+            echo "The sealed container reached the internet"; exit 1
+          fi
+      - name: Container logs
+        if: failure()
+        run: docker compose -f docker/compose.yml logs --tail 80
