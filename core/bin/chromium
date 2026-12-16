@@ -1,0 +1,12 @@
+#!/bin/sh
+# Chromium for browser tests (factory_testkit.web launches it through here).
+# Every command in the factory runs with a 4 GB soft limit on address space (CAGE in bin/factory): it stops a
+# runaway test. Chromium reserves far more address space than it uses and dies under that limit (SIGTRAP at start),
+# so this launcher lifts the soft limit for the browser alone. Its real memory still counts
+# against the container's 8 GB, and it inherits oom_score_adj 1000: it is among the first things the kernel kills.
+ulimit -S -v "$(ulimit -H -v)" 2>/dev/null
+for bin in /opt/ms-playwright/chromium_headless_shell-*/chrome-*/chrome-headless-shell; do
+  [ -x "$bin" ] && exec "$bin" "$@"
+done
+echo "factory chromium: no headless shell under /opt/ms-playwright" >&2
+exit 127

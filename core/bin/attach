@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Opens (or reopens) the factory floor: agents on the left, board and your shell on the right.
+set -euo pipefail
+S=factory
+
+if ! tmux has-session -t "$S" 2>/dev/null; then
+  cols=$(tput cols 2>/dev/null || echo 200)
+  lines=$(tput lines 2>/dev/null || echo 50)
+  tmux new-session -d -s "$S" -n floor -x "$cols" -y "$lines" "factory watch"
+  tmux set -t "$S" status-left " Factory · ${FACTORY_MODE:-sealed} "
+  tmux select-pane -t "$S":floor.1 -T "Agents, live"
+  tmux split-window -h -t "$S":floor.1 -l 45% "factory board"
+  tmux select-pane -t "$S":floor.2 -T "Board"
+  tmux split-window -v -t "$S":floor.2 -l 55% "bash --rcfile /opt/factory/bashrc -i"
+  tmux select-pane -t "$S":floor.3 -T "You"
+fi
+
+exec tmux attach -t "$S"

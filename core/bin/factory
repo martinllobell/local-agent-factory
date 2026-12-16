@@ -1,0 +1,2085 @@
+#!/usr/bin/env python3
+"""factory: deterministic orchestrator for local coding agents (Pi on any OpenAI-compatible server).
+
+The orchestrator is plain code on purpose. Models plan, write tests, code and
+review. This script decides what runs next, runs the gates and keeps the state.
+Read docs/ARCHITECTURE.md in the repository before changing it.
+"""
+
+from __future__ import annotations
+
+import ast
+import grp
+import hashlib
+import json
+import os
+import pwd
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+HOME = Path("/opt/factory")
+ROLES = HOME / "roles"
+GUARD = HOME / "guard.ts"
+TEMPLATE = HOME / "PROMPT.template.md"
+SELFTEST = HOME / "selftest" / "selftest.py"
+WORK = Path("/work")
+STATE = Path("/state")
+ACTIVITY = STATE / "activity.log"
+GATE_ROOT = Path("/var/gate")
+LLM = os.environ.get("FACTORY_LLM", "http://llm:1234/v1")
+MODEL = os.environ.get("FACTORY_MODEL", "qwen3.6-35b-a3b")
+MODE = os.environ.get("FACTORY_MODE", "sealed")
+BRANCH = "factory"
+MAX_ATTEMPTS = 3
+MAX_PLAN_ROUNDS = 4
+CHECK_TIMEOUT = 600
+MEM_KB = 4 * 1024 * 1024  # 4 GB soft limit on address space per command: a runaway test dies alone
+CTX_LIMIT = 52000  # input tokens per model call. Pi clamps the output to what fits the 65.5k window; when the
+                   # model is cut off anyway, stopped_for_tokens() sees it and the attempt gets a budget note.
+# Soft limit (-S): Python tests stay capped; only the factory's Chromium launcher (bin/chromium) lifts it, for the
+# browser alone, which reserves far more address space than it uses.
+CAGE = f"echo 1000 > /proc/self/oom_score_adj 2>/dev/null; ulimit -S -v {MEM_KB}"
+PROTECTED = ["tests/", ".factory/", "AGENTS.md", "PROMPT.md", ".gitignore"]
+DONE_HEADINGS = ("How I know it's right", "Cómo sé que está bien")
+GITIGNORE = (
+    "__pycache__/\n*.pyc\n.pytest_cache/\n.mypy_cache/\n.ruff_cache/\n.hypothesis/\n"
+    "node_modules/\n.factory/hidden/\n.factory/failed/\n.factory/shots/\n"
+)
+
+# Thinking per role. Measured on one Qwen model with real low/medium/high levels, one prompt, one run:
+# off 0 thinking tokens in 36 s, medium 278 in 46 s, high 3,623 in 7m17s. Writers think at medium, as other
+# people running this model for agentic coding do; planner and reviewer think at the top.
+ROLE = {
+    "planner": {
+        "thinking": "high", "tools": "read,grep,find,ls,write,edit,bash",
+        "allow": [".factory/", "AGENTS.md"], "deny": [], "timeout": 1800, "max_tools": 60, "color": "35",
+    },
+    "tester": {
+        "thinking": "medium", "tools": "read,grep,find,ls,write,edit,bash",
+        "allow": ["tests/", ".factory/hidden/"], "deny": [], "timeout": 1200, "max_tools": 45, "color": "36",
+    },
+    "coder": {
+        "thinking": "medium", "tools": "read,grep,find,ls,write,edit,bash",
+        "allow": [], "deny": PROTECTED, "timeout": 1500, "max_tools": 60, "color": "33",
+    },
+    "reviewer": {
+        "thinking": "high", "tools": "read,grep,find,ls",
+        "allow": [], "deny": ["*"], "timeout": 900, "max_tools": 30, "color": "34",
+    },
+    "auditor": {
+        "thinking": "high", "tools": "read,grep,find,ls",
+        "allow": [], "deny": ["*"], "timeout": 900, "max_tools": 30, "color": "32",
+    },
+}
+
+
+
+def time_scale(raw: str | None) -> float:
+    """FACTORY_TIME_SCALE: how much wall time a slower model gets, from 1 to 20. Unreadable values count as 1.
+    Never below 1 (it can't shorten a limit) and never above 20 (a typo can't remove the limit)."""
+    try:
+        v = float(raw or "1")
+    except ValueError:
+        return 1.0
+    return 1.0 if v != v else min(max(v, 1.0), 20.0)
+
+
+TIME_SCALE = time_scale(os.environ.get("FACTORY_TIME_SCALE"))
+
+
+def env_minutes(raw: str | None, default: int, lo: int = 1, hi: int = 240) -> int:
+    """A wait set in minutes (docker/.env), returned in seconds. Unreadable values take the default; the range is
+    clamped so a typo can neither make it instant nor remove it."""
+    try:
+        v = float(raw) if raw not in (None, "") else float(default)
+    except ValueError:
+        v = float(default)
+    if v != v:
+        v = float(default)
+    return int(min(max(v, lo), hi) * 60)
+
+
+# Night mode (`factory night`): a question waits QUESTION_TIMEOUT for you, then the run takes the night answer
+# and goes on. MODEL_WAIT is how long any run waits for the model to come back before it stops cleanly.
+NIGHT = False
+QUESTION_TIMEOUT = env_minutes(os.environ.get("FACTORY_QUESTION_TIMEOUT"), 10)
+MODEL_WAIT = env_minutes(os.environ.get("FACTORY_MODEL_WAIT"), 30)
+MAX_OUTAGE_REPEATS = 5  # times one agent step is repeated after the model failed under it
+_now, _sleep = time.time, time.sleep  # replaced by the selftest's fake clock
+_RUN: dict = {}  # the state of the run in progress, for the parts that report on it (model waits)
+
+
+def role_timeout(cfg: dict) -> int:
+    """A role's time limit in seconds, stretched by TIME_SCALE. Tool and context budgets are not scaled."""
+    return round(cfg["timeout"] * TIME_SCALE)
+
+
+def persistent_failures(failing: list[str], before: list[str]) -> bool:
+    """Two attempts in a row fail on mostly the same tests: half or more of either set repeats. Measuring
+    only against the new failures let a regressing attempt hide tests that never passed (2 impossible
+    tests inside 32 failures)."""
+    repeated = set(failing) & set(before)
+    return bool(failing and before) and len(repeated) * 2 >= min(len(set(failing)), len(set(before)))
+
+
+def context_used(usage: dict | None) -> int:
+    """Tokens of context a model call read. Servers with a prefix cache may report the cached part as
+    cacheRead and only the new part as input, so the cap must count all of them."""
+    u = usage or {}
+    return sum(int(u.get(k) or 0) for k in ("input", "cacheRead", "cacheWrite"))
+
+
+DIM, BOLD, RED, GREEN, YELLOW, CYAN = "2", "1", "31", "32", "33", "36"
+AGENT = pwd.getpwnam("agent")
+GATE_GID = grp.getgrnam("gate").gr_gid
+_lock = threading.Lock()
+
+
+def c(code: str, s: str) -> str:
+    return f"\033[{code}m{s}\033[0m"
+
+
+def act(text: str, end: str = "\n") -> None:
+    with _lock, open(ACTIVITY, "a", encoding="utf-8") as f:
+        f.write(text + end)
+
+
+def say(msg: str, code: str = "") -> None:
+    line = c(code, msg) if code else msg
+    print(line, flush=True)
+    act(f"\n{c(BOLD, '[factory]')} {line}")
+
+
+def tail(text: str, n: int) -> str:
+    lines = text.rstrip().splitlines()
+    return "\n".join(lines[-n:])
+
+
+def fmt_secs(s: float) -> str:
+    s = int(s)
+    if s >= 3600:
+        return f"{s // 3600}h{(s % 3600) // 60:02d}m"
+    return f"{s // 60}m{s % 60:02d}s" if s >= 60 else f"{s}s"
+
+
+# ---------------------------------------------------------------- processes
+
+def kill_group(p: subprocess.Popen) -> None:
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+_REAP = r"""
+import os, signal, sys
+needle = ("FACTORY_RUN=" + sys.argv[1]).encode()
+me, total = os.getpid(), 0
+for _ in range(200):
+    killed = 0
+    for d in os.listdir("/proc"):
+        if not d.isdigit() or int(d) == me:
+            continue
+        try:
+            with open(f"/proc/{d}/environ", "rb") as f:
+                if needle in f.read().split(b"\\0"):
+                    os.kill(int(d), signal.SIGKILL)
+                    killed += 1
+        except OSError:
+            continue
+    total += killed
+    if not killed:
+        break
+print(total)
+"""
+
+
+def reap(tag: str, users: tuple[str, ...] = ("agent", "gate")) -> int:
+    """Kill every process still carrying this run's tag: whatever an agent or a test left running.
+
+    Root can't read another user's /proc/<pid>/environ inside the container (no CAP_SYS_PTRACE),
+    so the scan runs as each user, which can read and signal its own processes.
+    """
+    total = 0
+    for user in users:
+        try:
+            out = subprocess.run(["runuser", "-u", user, "--", "python3", "-I", "-c", _REAP, tag],
+                                 capture_output=True, text=True, timeout=60).stdout.strip()
+            total += int(out or 0)
+        except (subprocess.TimeoutExpired, ValueError):
+            continue
+    return total
+
+
+def as_user(user: str, cmd: list[str], env: dict | None = None, root: Path | None = None) -> list[str]:
+    """`root` (a project folder or its gate copy) goes on PYTHONPATH after the factory's own folder, so
+    `python3 -m <pkg>` works from any working directory, as for an installed package (tests that run the
+    program from a temp folder could never pass otherwise), and a project file can't shadow the
+    factory's sitecustomize guard."""
+    home = "/home/agent" if user == "agent" else "/var/gate"
+    extra = [f"{k}={v}" for k, v in (env or {}).items()]
+    pythonpath = f"{HOME / 'py'}:{root}" if root else f"{HOME / 'py'}"
+    return ["runuser", "-u", user, "--", "env", f"HOME={home}", "LANG=C.UTF-8",
+            f"PYTHONPATH={pythonpath}", *extra, *cmd]
+
+
+def run(cmd: list[str], cwd: Path | None = None, timeout: int | None = None,
+        user: str | None = None, env: dict | None = None) -> tuple[int, str]:
+    """Run a command and wait for IT, not for whatever it left in the background.
+
+    Output is read in a thread. When the command exits (or times out), every process
+    it left behind is killed, which also closes the pipe they were holding.
+    """
+    tag = uuid.uuid4().hex
+    full = as_user(user, cmd, {**(env or {}), "FACTORY_RUN": tag}, root=cwd) if user else cmd
+    p = subprocess.Popen(full, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
+    lines: list[str] = []
+    reader = threading.Thread(target=lambda: lines.extend(p.stdout), daemon=True)
+    reader.start()
+    try:
+        rc = p.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        kill_group(p)
+        p.wait()
+        rc = 124
+    kill_group(p)
+    if user:
+        reap(tag)
+    reader.join(timeout=5)
+    out = "".join(lines)
+    if rc == 124:
+        out += f"\n[timeout after {timeout}s]"
+    return rc, out
+
+
+def git(proj: Path, *args: str) -> tuple[int, str]:
+    return run(["git", *args], cwd=proj, user="agent")
+
+
+def own(path: Path) -> None:
+    os.chown(path, AGENT.pw_uid, AGENT.pw_gid)
+
+
+def write_agent(path: Path, text: str, append: bool = False) -> None:
+    missing = []
+    parent = path.parent
+    while not parent.exists():
+        missing.append(parent)
+        parent = parent.parent
+    for d in reversed(missing):
+        d.mkdir()
+        own(d)
+    with open(path, "a" if append else "w", encoding="utf-8") as f:
+        f.write(text)
+    own(path)
+
+
+def commit(proj: Path, msg: str) -> str:
+    git(proj, "add", "-A")
+    git(proj, "commit", "-q", "-m", msg)
+    _, sha = git(proj, "rev-parse", "HEAD")
+    return sha.strip()
+
+
+def reset_to(proj: Path, sha: str) -> None:
+    git(proj, "reset", "-q", "--hard", sha)
+    git(proj, "clean", "-fdq")
+
+
+# ---------------------------------------------------------------- state
+
+def sdir(name: str) -> Path:
+    d = STATE / name
+    (d / "logs").mkdir(parents=True, exist_ok=True)
+    os.chmod(d, 0o711)
+    os.chmod(d / "logs", 0o700)
+    return d
+
+
+def load_state(name: str) -> dict:
+    p = STATE / name / "state.json"
+    try:
+        return json.loads(p.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def save_state(name: str, st: dict) -> None:
+    st["updated"] = time.time()
+    p = sdir(name) / "state.json"
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=1))
+    os.chmod(tmp, 0o600)
+    tmp.replace(p)
+
+
+def set_phase(st: dict, phase: str) -> None:
+    st["phase"] = phase
+    save_state(st["project"], st)
+
+
+def event(st: dict | None, kind: str, text: str) -> None:
+    """Something the morning report must tell: a decision taken for you ("night"), a model outage ("model"),
+    why the run ended ("stop"). Kept per run, in the state."""
+    if not st or not st.get("project"):
+        return
+    st.setdefault("events", []).append({"t": _now(), "kind": kind, "text": text})
+    save_state(st["project"], st)
+
+
+# ---------------------------------------------------------------- agents
+
+def summarize_args(tool: str, args) -> str:
+    if not isinstance(args, dict):
+        return ""
+    if tool == "bash":
+        s = args.get("command", "")
+    elif tool in ("read", "write", "edit", "ls"):
+        s = args.get("path", "")
+    elif tool in ("grep", "find"):
+        s = f"{args.get('pattern', '')} {args.get('path', '')}"
+    else:
+        s = json.dumps(args, ensure_ascii=False)
+    s = " ".join(str(s).split())
+    return s[:140] + ("…" if len(s) > 140 else "")
+
+
+def text_of(msg: dict) -> str:
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content
+    return "".join(p.get("text", "") for p in content or []
+                   if isinstance(p, dict) and p.get("type") == "text")
+
+
+def short_result(result) -> str:
+    if isinstance(result, dict):
+        result = text_of(result) or json.dumps(result, ensure_ascii=False)
+    s = " ".join(str(result).split())
+    return s[:160]
+
+
+class LoopGuard:
+    """Spots an agent stuck repeating itself: the same tool call, or the same text, over and over."""
+    TOOL_REPEATS = 4
+    TEXT_REPEATS = 3
+
+    def __init__(self) -> None:
+        self.last_tool, self.tool_count = None, 0
+        self.last_text, self.text_count = None, 0
+
+    def tool(self, name: str, args) -> bool:
+        sig = (name, json.dumps(args, sort_keys=True, ensure_ascii=False))
+        self.tool_count = self.tool_count + 1 if sig == self.last_tool else 1
+        self.last_tool = sig
+        return self.tool_count >= self.TOOL_REPEATS
+
+    def text(self, txt: str) -> bool:
+        t = " ".join(txt.split())
+        if not t:
+            return False
+        self.text_count = self.text_count + 1 if t == self.last_text else 1
+        self.last_text = t
+        return self.text_count >= self.TEXT_REPEATS
+
+
+class ModelGone(Exception):
+    """The model didn't come back within MODEL_WAIT: the run stops cleanly and says so."""
+
+
+# Errors that mean the model server failed, not the agent: the step is repeated once the model generates again.
+OUTAGE = re.compile(r"connection|terminated|socket|econn|fetch failed|timed? ?out|\b50[0234]\b|overloaded|"
+                    r"unavailable|no models? loaded|model.*not loaded", re.I)
+
+
+def model_failed(res: dict) -> bool:
+    """Pi's last answer ended in a provider error and the factory didn't stop it itself. Pi exits 0 with no text
+    when the model can't be reached (after 3 quick retries), so the exit code alone says nothing."""
+    return bool(res.get("provider_error")) and not res.get("timed_out") and not res.get("over_budget")
+
+
+def stopped_for_tokens(msg: dict) -> bool:
+    """True when an assistant message ended because the model ran out of output tokens: Pi cut it off mid-answer
+    and exited 0 with no error, so without this the factory reads a cut-off answer as a finished one. Seen in
+    real runs: two test writers died this way without writing a single test (tasks skipped for "0 hidden
+    tests"), and a coder died mid-write, attempt after attempt."""
+    return msg.get("role") == "assistant" and msg.get("stopReason") == "length"
+
+
+def llm_generates(timeout: int = 300) -> bool:
+    """The model answers a 1-token request. Stronger than llm_alive(): some servers answer 200 on
+    /models while they reload a crashed engine; a request then waits in the queue and succeeds once it's back."""
+    body = json.dumps({"model": MODEL, "messages": [{"role": "user", "content": "Reply with OK."}],
+                       "max_tokens": 1, "reasoning_effort": "none"}).encode()
+    req = urllib.request.Request(LLM + "/chat/completions", body, {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status == 200 and bool(json.load(r).get("choices"))
+    except Exception:
+        return False
+
+
+def wait_for_model(why: str) -> str:
+    """'up' if the model generates right now; otherwise wait (10 s, doubling to 60 s) until it does: 'back', or
+    'gone' after MODEL_WAIT."""
+    if llm_generates():
+        return "up"
+    st = _RUN.get("st")
+    prev = st.get("phase", "") if st else ""
+    say(f"The model {why}. Waiting for it to come back, up to {MODEL_WAIT // 60} min.", YELLOW)
+    if st:
+        set_phase(st, "waiting for the model")
+    t0, step = _now(), 10
+    while _now() - t0 < MODEL_WAIT:
+        _sleep(step)
+        step = min(step * 2, 60)
+        if llm_alive() and llm_generates():
+            gone = fmt_secs(_now() - t0)
+            event(st, "model", f"the model {why}; it answered again after {gone}")
+            say(f"The model is back after {gone}.", GREEN)
+            if st:
+                set_phase(st, prev)
+            return "back"
+    event(st, "model", f"the model {why} and didn't come back in {MODEL_WAIT // 60} min")
+    return "gone"
+
+
+def run_agent(role: str, proj: Path, prompt: str) -> dict:
+    """One agent step. If the model fails under it (crash, restart, unloaded), wait for the model and repeat the
+    step: an outage must not cost the coder an attempt, nor let a reviewer that never answered count as PASS."""
+    res: dict = {}
+    for _ in range(MAX_OUTAGE_REPEATS):
+        res = run_agent_once(role, proj, prompt)
+        if not model_failed(res):
+            return res
+        err = " ".join(str(res["provider_error"]).split())[:120]
+        act(c(RED, f"\n   the model failed during the {role}'s step: {err}"))
+        outcome = wait_for_model(f"failed during the {role}'s step ({err})")
+        if outcome == "gone":
+            raise ModelGone(f"the model failed during the {role}'s step and didn't come back in {MODEL_WAIT // 60} min")
+        if outcome == "up" and not OUTAGE.search(err):
+            return res  # the model works and the error isn't an outage: a normal failure, handled as before
+        act(c(DIM, f"\n   repeating the {role}'s step"))
+    return res
+
+
+def run_agent_once(role: str, proj: Path, prompt: str) -> dict:
+    cfg = ROLE[role]
+    system = (ROLES / f"{role}.md").read_text() + "\n\n" + (ROLES / "limits.md").read_text()
+    env = {
+        "FACTORY_ROLE": role,
+        "FACTORY_WRITE_ALLOW": ",".join(cfg["allow"]),
+        "FACTORY_WRITE_DENY": ",".join(cfg["deny"]),
+        "PI_OFFLINE": "1", "PI_SKIP_VERSION_CHECK": "1", "PI_TELEMETRY": "0",
+        "FACTORY_RUN": uuid.uuid4().hex,
+    }
+    cmd = as_user("agent", [
+        "pi", "-p", "--mode", "json", "--no-session",
+        "--no-extensions", "--extension", str(GUARD), "--no-skills",
+        "--provider", "lmstudio", "--model", MODEL,
+        "--thinking", cfg["thinking"], "--tools", cfg["tools"],
+        "--system-prompt", system, prompt,
+    ], env, root=proj)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    logdir = sdir(proj.name) / "logs"
+    tag = c(cfg["color"], f"[{role}]")
+    act(f"\n\n{c(cfg['color'], '━━ ' + role.upper())} {c(DIM, proj.name + ' · ' + datetime.now().strftime('%H:%M:%S'))}")
+
+    t0 = time.time()
+    with open(logdir / f"{stamp}-{role}.jsonl", "w", encoding="utf-8") as raw, \
+         open(logdir / f"{stamp}-{role}.stderr", "w+", encoding="utf-8") as err:
+        p = subprocess.Popen(cmd, cwd=proj, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err,
+                             text=True, errors="replace", start_new_session=True)
+        timed_out = threading.Event()
+
+        def on_timeout() -> None:
+            timed_out.set()
+            kill_group(p)
+
+        timer = threading.Timer(role_timeout(cfg), on_timeout)
+        timer.start()
+        final, tools, errors, over_budget, peak, looping = "", 0, 0, False, 0, False
+        out_of_tokens = 0  # assistant messages Pi cut off for running out of output tokens
+        provider_error = None  # set while the last assistant message ended in a provider error
+        guard = LoopGuard()
+
+        def stop(why: str, is_loop: bool = False) -> None:
+            nonlocal looping, over_budget
+            over_budget = True
+            looping = looping or is_loop
+            act(c(RED, f"\n   stopped the {role}: {why}"))
+            kill_group(p)
+            reap(env["FACTORY_RUN"])
+        try:
+            for line in p.stdout:
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    raw.write(line)
+                    continue
+                kind = ev.get("type")
+                if kind != "message_update":
+                    raw.write(line)
+                if kind == "message_update":
+                    ae = ev.get("assistantMessageEvent") or {}
+                    if ae.get("type") == "text_delta":
+                        act(ae.get("delta", ""), end="")
+                    elif ae.get("type") == "thinking_delta":
+                        act(c(DIM, ae.get("delta", "")), end="")
+                elif kind == "message_end":
+                    msg = ev.get("message") or {}
+                    if msg.get("role") == "assistant":
+                        provider_error = ((msg.get("errorMessage") or "provider error")
+                                          if msg.get("stopReason") == "error" else None)
+                        if stopped_for_tokens(msg):
+                            out_of_tokens += 1
+                    if msg.get("role") == "assistant" and text_of(msg).strip():
+                        final = text_of(msg)
+                        if guard.text(final) and not over_budget:
+                            stop("it is stuck repeating the same text", is_loop=True)
+                    used = context_used(msg.get("usage"))
+                    peak = max(peak, used)
+                    if msg.get("role") == "assistant" and used > CTX_LIMIT and not over_budget:
+                        stop(f"its context reached {used:,} tokens (cap {CTX_LIMIT:,}) before it filled up")
+                elif kind == "tool_execution_start":
+                    tools += 1
+                    name = ev.get("toolName", "?")
+                    act(f"\n{tag} → {name} {c(DIM, summarize_args(name, ev.get('args')))}")
+                    if guard.tool(name, ev.get("args")) and not over_budget:
+                        stop("it is stuck repeating the same tool call", is_loop=True)
+                    if tools > cfg["max_tools"] and not over_budget:
+                        stop(f"it used up its budget of {cfg['max_tools']} tool calls")
+                elif kind == "tool_execution_end" and ev.get("isError"):
+                    errors += 1
+                    act(c(RED, f"   ✗ {short_result(ev.get('result'))}"))
+                elif kind == "auto_retry_start":
+                    act(c(YELLOW, f"\n   automatic retry {ev.get('attempt')}: {ev.get('errorMessage')}"))
+                elif kind == "compaction_start":
+                    act(c(DIM, "\n   compacting context…"))
+            p.wait()
+        finally:
+            timer.cancel()
+            left = reap(env["FACTORY_RUN"])
+            if left:
+                act(c(DIM, f"\n   killed {left} process(es) the {role} left running"))
+        if p.returncode and not final:
+            err.seek(0)
+            why = err.read()
+            if timed_out.is_set():
+                act(c(RED, f"\n   the {role} hit its {role_timeout(cfg) // 60}-minute limit and was stopped"))
+            elif p.returncode in (-9, 137) or "Killed" in why:
+                act(c(RED, "\n   the system killed the agent: almost always the sandbox ran out of memory"))
+            else:
+                act(c(RED, "\n   pi failed: " + tail(why, 6)))
+
+    secs = time.time() - t0
+    act(c(DIM, f"\n   {role}: {fmt_secs(secs)} · {tools} tools · {errors} errors · peak context {peak:,} tokens"
+               + (c(YELLOW, f" · output cut off {out_of_tokens}x (out of tokens)") if out_of_tokens else "")))
+    m = re.search(r"STATUS:\s*CRITICAL:?\s*(.+)", final)
+    return {
+        "text": final, "rc": p.returncode, "timed_out": timed_out.is_set(),
+        "critical": m.group(1).strip() if m else None, "secs": secs, "over_budget": over_budget,
+        "out_of_tokens": out_of_tokens, "looping": looping, "provider_error": provider_error,
+        "tests_wrong": (lambda w: w.group(1).strip()[:3000] if w else None)(
+            re.search(r"STATUS:\s*TESTS[_ ]WRONG:?\s*(.+)", final, re.S)),
+    }
+
+
+# ---------------------------------------------------------------- the judge (Claude)
+# The review is Claude's when a token is configured: the only part of the factory that is not the local model, so
+# it can catch a misunderstanding that the local model's code and its own tests share. It runs as user `judge`
+# (not `agent`), read-only. Its token never reaches an agent: the file lives under /root (agents can't enter it)
+# and goes to Claude Code through the process environment only, never the command line, which `ps` shows to
+# every user. If Claude can't judge (no token, usage limit, no network, no verdict), the local reviewer does and
+# the run's report says so: a judge that never answered is never a PASS.
+
+JUDGE = os.environ.get("FACTORY_JUDGE", "claude").strip().lower()  # claude | local
+JUDGE_MODEL = os.environ.get("FACTORY_JUDGE_MODEL", "claude-opus-5-5")
+JUDGE_EFFORT = os.environ.get("FACTORY_JUDGE_EFFORT", "high")
+JUDGE_TOKEN = Path("/root/secrets/claude-token")
+JUDGE_HOME = Path("/var/judge")
+JUDGE_TOOLS = "Read,Grep,Glob"
+JUDGE_TIMEOUT = 900  # Claude's speed doesn't depend on the local machine: no time scale
+JUDGE_MAX_TOOLS = 40
+JUDGE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+JUDGE_COLOR = "94"
+
+
+def judge_token() -> str:
+    """The Claude token, or "" when the judge is set to local or no token is configured."""
+    if JUDGE != "claude":
+        return ""
+    try:
+        return JUDGE_TOKEN.read_text().strip()
+    except OSError:
+        return ""
+
+
+def judge_label() -> str:
+    if JUDGE != "claude":
+        return "local model (FACTORY_JUDGE=local)"
+    return f"Claude ({JUDGE_MODEL}, effort {JUDGE_EFFORT})" if judge_token() else "local model (no Claude token)"
+
+
+def judge_env(token: str, tag: str) -> dict:
+    """The judge's whole environment: nothing inherited from root, and the only place the token goes."""
+    return {"PATH": JUDGE_PATH, "HOME": str(JUDGE_HOME), "LANG": "C.UTF-8", "FACTORY_RUN": tag,
+            "CLAUDE_CODE_OAUTH_TOKEN": token, "DISABLE_AUTOUPDATER": "1", "DISABLE_TELEMETRY": "1",
+            "DISABLE_ERROR_REPORTING": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+
+
+def judge_cmd(system: str) -> list[str]:
+    """Claude Code in print mode, read-only: Read, Grep and Glob only; restricted mode (no code-running tools, no
+    settings files, file tools confined to the project); safe mode (no CLAUDE.md, skills, plugins or hooks the
+    project could bring); no MCP servers, no slash commands, nothing saved. The prompt goes in on stdin: a long diff
+    can pass the kernel's 128 KB limit for one argument."""
+    return ["runuser", "-u", "judge", "--", "claude", "-p", "--output-format", "stream-json", "--verbose",
+            "--model", JUDGE_MODEL, "--effort", JUDGE_EFFORT,
+            "--restricted", "--safe-mode", "--strict-mcp-config", "--tools", JUDGE_TOOLS,
+            "--disable-slash-commands", "--no-session-persistence",
+            "--system-prompt", system]
+
+
+def judge_result(lines: list[str]) -> dict:
+    """Claude Code's stream-json, read: the final text, the tool calls, and an error when Claude didn't answer."""
+    text, error, tools = "", None, 0
+    for line in lines:
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("type") == "assistant":
+            tools += sum(1 for b in (ev.get("message") or {}).get("content") or []
+                         if isinstance(b, dict) and b.get("type") == "tool_use")
+        elif ev.get("type") == "result":
+            if ev.get("is_error") or ev.get("subtype") != "success":
+                error = " ".join(str(ev.get("result") or ev.get("subtype") or "error").split())[:200]
+                text = ""
+            else:
+                text, error = str(ev.get("result") or ""), None
+    if not text and not error:
+        error = "Claude gave no answer"
+    return {"text": text, "error": error, "tools": tools}
+
+
+def judge_args(tool: str, args) -> str:
+    if not isinstance(args, dict):
+        return ""
+    s = " ".join(str(args.get(k, "")) for k in ("file_path", "pattern", "path") if args.get(k))
+    s = " ".join(s.split())
+    return s[:140] + ("…" if len(s) > 140 else "")
+
+
+def run_judge(proj: Path, prompt: str) -> dict:
+    token = judge_token()
+    if not token:
+        return {"text": "", "error": "no Claude token", "tools": 0}
+    system = (ROLES / "reviewer.md").read_text() + "\n\n" + (ROLES / "judge.md").read_text()
+    tag = uuid.uuid4().hex
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    logdir = sdir(proj.name) / "logs"
+    head = c(JUDGE_COLOR, "[judge]")
+    act(f"\n\n{c(JUDGE_COLOR, '━━ JUDGE')} {c(DIM, f'{JUDGE_MODEL} · {proj.name} · ' + datetime.now().strftime('%H:%M:%S'))}")
+    t0 = time.time()
+    lines: list[str] = []
+    tools, over, timed_out = 0, False, threading.Event()
+    with open(logdir / f"{stamp}-judge.jsonl", "w", encoding="utf-8") as raw, \
+         open(logdir / f"{stamp}-judge.stderr", "w+", encoding="utf-8") as err:
+        p = subprocess.Popen(judge_cmd(system), cwd=proj, env=judge_env(token, tag),
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
+                             text=True, errors="replace", start_new_session=True)
+
+        def feed() -> None:
+            try:
+                p.stdin.write(prompt)
+                p.stdin.close()
+            except OSError:
+                pass
+
+        threading.Thread(target=feed, daemon=True).start()
+
+        def on_timeout() -> None:
+            timed_out.set()
+            kill_group(p)
+
+        timer = threading.Timer(JUDGE_TIMEOUT, on_timeout)
+        timer.start()
+        try:
+            for line in p.stdout:
+                lines.append(line)
+                raw.write(line)
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(ev, dict) or ev.get("type") != "assistant":
+                    continue
+                for b in (ev.get("message") or {}).get("content") or []:
+                    if not isinstance(b, dict):
+                        continue
+                    if b.get("type") == "text" and b.get("text", "").strip():
+                        act("\n" + b["text"], end="")
+                    elif b.get("type") == "tool_use":
+                        tools += 1
+                        act(f"\n{head} → {b.get('name', '?')} {c(DIM, judge_args(b.get('name', ''), b.get('input')))}")
+                        if tools > JUDGE_MAX_TOOLS and not over:
+                            over = True
+                            act(c(RED, f"\n   stopped the judge: it used up its budget of {JUDGE_MAX_TOOLS} tool calls"))
+                            kill_group(p)
+            p.wait()
+        finally:
+            timer.cancel()
+            reap(tag, ("judge",))
+        err.seek(0)
+        why = err.read()
+    res = judge_result(lines)
+    if timed_out.is_set():
+        res["error"] = f"no answer in {JUDGE_TIMEOUT // 60} min"
+    elif over:
+        res["error"] = f"used up its {JUDGE_MAX_TOOLS} tool calls"
+    elif res["error"] == "Claude gave no answer" and why.strip():
+        res["error"] = " ".join(tail(why, 3).split())[:200]
+    if res["error"]:
+        res["text"] = ""
+    act(c(DIM, f"\n   judge: {fmt_secs(time.time() - t0)} · {tools} tools" + (f" · {res['error']}" if res["error"] else "")))
+    return res
+
+
+# ---------------------------------------------------------------- guardrails and gates
+
+def inside(path: str, prefix: str) -> bool:
+    if prefix == "*":
+        return True
+    bare = prefix.rstrip("/")
+    return path == bare or path.startswith(bare + "/")
+
+
+def changed_paths(proj: Path) -> list[str]:
+    _, out = git(proj, "status", "--porcelain=v1", "-z", "-uall")
+    items, paths, i = out.split("\0"), [], 0
+    while i < len(items):
+        entry = items[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        paths.append(entry[3:])
+        if entry[0] in "RC":
+            i += 1
+    return paths
+
+
+def enforce(proj: Path, role: str) -> list[str]:
+    """Revert every change the role was not allowed to make. Deterministic, layer 2."""
+    cfg = ROLE[role]
+    bad = [p for p in changed_paths(proj)
+           if any(inside(p, d) for d in cfg["deny"])
+           or (cfg["allow"] and not any(inside(p, a) for a in cfg["allow"]))]
+    for p in bad:
+        tracked, _ = git(proj, "ls-files", "--error-unmatch", "--", p)
+        if tracked == 0:
+            git(proj, "checkout", "HEAD", "--", p)
+        else:
+            run(["rm", "-rf", "--", p], cwd=proj, user="agent")
+    if bad:
+        act(c(RED, f"\n   reverted (the {role} may not touch it): {', '.join(bad[:8])}"))
+    return bad
+
+
+def gate_checks(proj: Path) -> tuple[bool, str]:
+    if not (proj / ".factory" / "checks.sh").exists():
+        return False, ".factory/checks.sh does not exist"
+    rc, out = run(["bash", "-c", f"{CAGE}; exec bash .factory/checks.sh"],
+                  cwd=proj, timeout=CHECK_TIMEOUT, user="agent")
+    return rc == 0, tail(out, 80)
+
+
+def gate_lint(proj: Path) -> tuple[bool, str]:
+    if not (proj / ".factory" / "lint.sh").exists():
+        return False, ".factory/lint.sh does not exist"
+    rc, out = run(["bash", "-c", f"{CAGE}; exec bash .factory/lint.sh"],
+                  cwd=proj, timeout=CHECK_TIMEOUT, user="agent")
+    return rc == 0, tail(out, 40)
+
+
+def holdout_dir(proj: Path, tid: str) -> Path:
+    return STATE / proj.name / "holdout" / tid
+
+
+def stash_hidden(proj: Path, tid: str) -> int:
+    """Move the hidden tests out of the agents' reach (root:gate, 750)."""
+    src = proj / ".factory" / "hidden"
+    if not src.exists():
+        return 0
+    files = [f for f in src.rglob("*") if f.is_file()]
+    hidden = {f.read_bytes() for f in files}
+    n_tests = count_tests(files)
+    if files:
+        dst = holdout_dir(proj, tid)
+        shutil.rmtree(dst, ignore_errors=True)
+        shutil.copytree(src, dst)
+        hold = dst.parent
+        for d in [hold, *hold.rglob("*")]:
+            os.chown(d, 0, GATE_GID)
+            os.chmod(d, 0o750 if d.is_dir() else 0o640)
+    shutil.rmtree(src, ignore_errors=True)
+    tests = proj / "tests"
+    for t in (list(tests.rglob("*")) if tests.exists() else []):
+        if t.is_file() and "__pycache__" not in t.parts and t.read_bytes() in hidden:
+            run(["rm", "-f", "--", str(t)], user="agent")
+            act(c(YELLOW, f"\n   deleted {t.relative_to(proj)}: it was a copy of a hidden test and the coder would see it"))
+    return n_tests
+
+
+def count_tests(files: list[Path]) -> int:
+    """Test functions (`def test_*`, also inside classes) in these Python files. A parametrized test counts once;
+    a file that doesn't parse counts 0. The hidden-test check counts tests, not files: one file may hold several."""
+    n = 0
+    for f in files:
+        if f.suffix != ".py":
+            continue
+        try:
+            tree = ast.parse(f.read_text(errors="replace"))
+        except (SyntaxError, ValueError):
+            continue
+        n += sum(1 for node in ast.walk(tree)
+                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"))
+    return n
+
+
+def stored_hidden(proj: Path, tid: str) -> int:
+    """Hidden tests the holdout keeps for this task: what the hidden-test gate will actually run. A retry that
+    writes new hidden files replaces the old ones, so this (not a running total) is the number to check."""
+    hd = holdout_dir(proj, tid)
+    return count_tests(sorted(hd.rglob("*.py"))) if hd.exists() else 0
+
+
+def gate_hidden(proj: Path, tid: str) -> tuple[bool | None, str]:
+    hd = holdout_dir(proj, tid)
+    if not hd.exists() or not any(f.is_file() for f in hd.rglob("*")):
+        return None, "no hidden tests"
+    box = GATE_ROOT / f"{proj.name}-{tid}"
+    shutil.rmtree(box, ignore_errors=True)
+    shutil.copytree(proj, box, ignore=shutil.ignore_patterns(".git"), symlinks=True)
+    shutil.copytree(hd, box / "tests" / "_hidden", dirs_exist_ok=True)
+    (box / ".tmp").mkdir(exist_ok=True)
+    run(["chown", "-R", "gate:gate", str(box)])
+    rc, out = run(["bash", "-c", f"{CAGE}; exec bash .factory/test_hidden.sh tests/_hidden"], cwd=box,
+                  timeout=CHECK_TIMEOUT, user="gate", env={"TMPDIR": str(box / ".tmp")})
+    shutil.rmtree(box, ignore_errors=True)
+    run(["find", "/tmp", "/var/tmp", "/dev/shm", "-xdev", "-user", "gate", "-delete"])
+    return rc == 0, tail(out, 40)
+
+
+RECURSE = re.compile(r"""checks\.sh|lint\.sh|test_hidden\.sh|["']-m["']\s*,\s*["']pytest["']|-m\s+pytest\b|["']pytest["']\s*[,\]]""")
+
+
+def recursive_tests(files: list[Path]) -> list[str]:
+    """Test files that run the test suite or a .factory script: they call themselves forever."""
+    bad = []
+    for f in files:
+        try:
+            if RECURSE.search(f.read_text(errors="replace")):
+                bad.append(f.name)
+        except OSError:
+            continue
+    return bad
+
+
+def gate_line(label: str, ok: bool | None) -> None:
+    mark = c(GREEN, "✓") if ok else (c(DIM, "—") if ok is None else c(RED, "✗"))
+    act(f"\n{c(GREEN, '[gates]')} {label} {mark}")
+
+
+# ---------------------------------------------------------------- test audit
+# The same model writes the code and the tests, so a test can be wrong and still look fine to every gate (a hidden
+# test once wanted menu digit 1 for the archer while PROMPT.md says 2: 13 coder attempts burned on it). A fresh
+# read-only agent compares the tests with the request; a claim only counts if its quote is really in the request.
+
+AUDIT_LINE = re.compile(r"^\W*CONTRADICTION:\s*(.+?)\s*\|\s*(.+?)\s*\|\s*QUOTE:\s*(.+?)\s*$", re.M)
+
+
+def _norm(text: str) -> str:
+    text = text.replace("`", "").replace("\u201c", '"').replace("\u201d", '"').replace("\u2019", "'")
+    return re.sub(r"\s+", " ", text).strip().lower()
+
+
+def verified_contradictions(text: str, sources: list[str]) -> tuple[list[str], int]:
+    """(claims whose quote is in the sources, word by word; number of claims dropped)."""
+    hay = _norm("\n".join(sources))
+    kept, dropped = [], 0
+    for test, expects, quote in AUDIT_LINE.findall(text or ""):
+        q = _norm(quote.strip().strip("\"'"))
+        if len(q) >= 6 and "..." not in q and q in hay:
+            kept.append(f"- {test}: the test expects {expects}, but the request says: \"{quote.strip()}\"")
+        else:
+            dropped += 1
+    return kept, dropped
+
+
+def hidden_text(proj: Path, tid: str, limit: int = 20000) -> str:
+    hd = holdout_dir(proj, tid)
+    files = sorted(f for f in hd.rglob("*.py") if "__pycache__" not in f.parts) if hd.exists() else []
+    text = "\n\n".join(f"### hidden test file {f.relative_to(hd)}\n```python\n{f.read_text(errors='replace')}\n```"
+                       for f in files)
+    return text[:limit]
+
+
+def audit_tests(proj: Path, st: dict, tf: Path, visible: list[str], hidden: str, failure: str = "") -> list[str]:
+    """Verified contradictions between the task's tests and the request. Empty list: nothing proven wrong."""
+    if not visible and not hidden:
+        return []
+    set_phase(st, f"auditing the tests of {tf.stem}")
+    parts = [f"Audit the tests of this task against the request.\n\nTask file: .factory/tasks/{tf.name}\n\n{tf.read_text()}",
+             "The request is PROMPT.md in the project root: read the parts these tests touch."]
+    if visible:
+        parts.append("Visible test files to audit (read them): " + ", ".join(visible))
+    if hidden:
+        parts.append("Hidden test files to audit (they are not on disk, here is their text):\n\n" + hidden)
+    if failure:
+        parts.append("These tests failed against the coder's code. Their output:\n```\n" + failure + "\n```\n"
+                     "Decide for each failing assertion whether the test or the code disagrees with the request.")
+    res = run_agent("auditor", proj, "\n\n".join(parts))
+    sources = [tf.read_text()] + [(proj / p).read_text(errors="replace") for p in ("PROMPT.md", ".factory/spec.md")
+                                  if (proj / p).is_file()]
+    kept, dropped = verified_contradictions(res.get("text") or "", sources)
+    gate_line("tests agree with PROMPT.md (auditor)", not kept)
+    if dropped:
+        act(c(DIM, f"\n   {dropped} auditor claim(s) dropped: the quote isn't in the request"))
+    for k in kept:
+        act(c(YELLOW, f"\n   {k}"))
+    return kept
+
+
+def restore_hidden(proj: Path, tid: str) -> None:
+    """Put the stored hidden tests back in .factory/hidden/ so the test writer can fix them."""
+    hd = holdout_dir(proj, tid)
+    if hd.exists():
+        shutil.copytree(hd, proj / ".factory" / "hidden", dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        run(["chown", "-R", "agent:agent", str(proj / ".factory" / "hidden")])
+
+
+# ---------------------------------------------------------------- plan
+
+def section(text: str, name: str) -> str | None:
+    m = re.search(rf"^##\s+{re.escape(name)}\s*$(.*?)(?=^##\s|\Z)", text, re.M | re.S)
+    return m.group(1).strip() if m else None
+
+
+def done_section(prompt: str) -> str:
+    """The human's own definition of done in PROMPT.md, in English or in older Spanish requests."""
+    for heading in DONE_HEADINGS:
+        s = section(prompt, heading)
+        if s is not None:
+            return s
+    return ""
+
+
+def bullets(block: str | None) -> list[str]:
+    return [ln for ln in (block or "").splitlines() if re.match(r"^\s*[-*]\s+\S", ln)]
+
+
+def task_files(proj: Path) -> list[Path]:
+    d = proj / ".factory" / "tasks"
+    return sorted(d.glob("*.md")) if d.exists() else []
+
+
+def task_title(tf: Path) -> str:
+    for ln in tf.read_text().splitlines():
+        if ln.startswith("# "):
+            return ln[2:].strip()
+    return tf.stem
+
+
+def validate_plan(proj: Path) -> list[str]:
+    errs = []
+    f = proj / ".factory"
+    spec = f / "spec.md"
+    if not spec.exists() or len(spec.read_text().strip()) < 80:
+        errs.append(".factory/spec.md is missing or nearly empty")
+    for script in ("lint.sh", "checks.sh", "test_hidden.sh"):
+        p = f / script
+        if not p.exists():
+            errs.append(f".factory/{script} is missing")
+            continue
+        rc, out = run(["bash", "-n", str(p)])
+        if rc:
+            errs.append(f".factory/{script} has a bash syntax error: {tail(out, 2)}")
+    tasks = task_files(proj)
+    if not tasks:
+        errs.append("there are no task files in .factory/tasks/")
+    prompt = (proj / "PROMPT.md").read_text() if (proj / "PROMPT.md").exists() else ""
+    wanted = re.findall(r"`([^`\n]+)`", done_section(prompt))
+    planned = "\n".join(t.read_text() for t in tasks)
+    missing = [w for w in dict.fromkeys(wanted) if w not in planned]
+    if missing:
+        errs.append("these exact values from PROMPT.md's '## How I know it's right' appear in no task; copy each one "
+                    "verbatim into the Acceptance of the task that covers it: " + "; ".join(f"`{m}`" for m in missing[:12]))
+    if len(tasks) > 8:
+        errs.append(f"{len(tasks)} tasks; plan at most 8 (a first milestone)")
+    for t in tasks:
+        txt = t.read_text()
+        if not re.match(r"^\d{2}-[a-z0-9][a-z0-9-]*\.md$", t.name):
+            errs.append(f"{t.name}: the name must look like 03-short-slug.md")
+        for h in ("Goal", "Files", "Interface", "Acceptance"):
+            if section(txt, h) is None:
+                errs.append(f"{t.name}: missing the '## {h}' section")
+        files_listed = bullets(section(txt, "Files"))
+        if re.match(r"^\d{2}-(unit-|integration-)?tests?\.md$", t.name) or (
+                files_listed and all(re.search(r"(^|[\s`/])tests/|/test_|[\s`]test_", ln) for ln in files_listed)):
+            errs.append(f"{t.name}: tests are written automatically for every task; don't plan a task that only writes tests")
+        n_files = len(files_listed)
+        if n_files > 3:
+            errs.append(f"{t.name}: lists {n_files} files; at most 3")
+        if section(txt, "Acceptance") is not None and not bullets(section(txt, "Acceptance")):
+            errs.append(f"{t.name}: '## Acceptance' needs bullet points")
+    return errs
+
+
+def project_listing(proj: Path) -> str:
+    _, out = git(proj, "ls-files", "--others", "--cached", "--exclude-standard")
+    files = [ln for ln in out.splitlines() if ln.strip()]
+    shown = files[:80]
+    more = f"\n… and {len(files) - 80} more" if len(files) > 80 else ""
+    return "\n".join(shown) + more
+
+
+# Night answers. Each is (what the code receives, what the morning report says was done).
+NIGHT_GO_ON = ("Nobody is available to answer tonight (night mode). Go on with the most reasonable reading of the "
+               "task and PROMPT.md, and write the assumption you made in a short comment.")
+NIGHT_PLAN = ("Nobody answered overnight (night mode). Go on with your assumptions and write them in spec.md under "
+              "'Assumptions'.")
+NIGHT_SKIP = ("s", "skipped the task and went on with the next one")
+
+
+def night_pick(ts: dict, chance: tuple[str, str]) -> tuple[str, str]:
+    """Night mode's answer for a stuck task: one second chance per task, then skip it, so one bad task can't eat
+    the night and the run always moves on."""
+    return chance if not ts.get("night_chances") else NIGHT_SKIP
+
+
+def read_answer(timeout: float | None) -> str | None:
+    """A line typed in the terminal. None when there is no terminal, it was closed, or nobody typed anything in
+    `timeout` seconds (None waits forever, as in a day run)."""
+    if not sys.stdin.isatty():
+        return None
+    if timeout is None:
+        try:
+            return input("> ").strip()
+        except EOFError:
+            return None
+    print("> ", end="", flush=True)
+    ready, _, _ = select.select([sys.stdin], [], [], timeout)
+    if not ready:
+        print()
+        return None
+    line = sys.stdin.readline()
+    return line.strip() if line else None
+
+
+def ask(st: dict, question: str, hint: str, on_eof: str = "",
+        night: tuple[str, str] | None = None, ts: dict | None = None) -> str:
+    """Ask the person. In a day run it waits for an answer (with no terminal, `on_eof`). In night mode it waits
+    QUESTION_TIMEOUT, then takes `night` and records it for the morning report; `ts` counts the task's chances."""
+    st["question"] = question
+    set_phase(st, "waiting for your answer")
+    print("\a", end="", flush=True)
+    say("⚠ " + question, YELLOW)
+    print(c(DIM, hint))
+    use_night = NIGHT and night is not None
+    if use_night:
+        print(c(DIM, f"Night mode: with no answer in {QUESTION_TIMEOUT // 60} min, I'll go on: {night[1]}."))
+    answer = read_answer(QUESTION_TIMEOUT if use_night else None)
+    st["question"] = None
+    if answer is None and use_night:
+        answer = night[0]
+        if ts is not None:
+            ts["night_chances"] = ts.get("night_chances", 0) + 1
+        event(st, "night", f"{question} → {night[1]}")
+        act(f"\n{c(BOLD, '[night]')} nobody answered: {night[1]}")
+    else:
+        answer = on_eof if answer is None else answer
+        act(f"\n{c(BOLD, '[you]')} {answer or '(go on with your assumptions)'}")
+    set_phase(st, "continuing with your answer")
+    return answer
+
+
+def plan(proj: Path, st: dict) -> bool:
+    feedback = ""
+    for _ in range(MAX_PLAN_ROUNDS):
+        set_phase(st, "planning")
+        prompt = (
+            "Read PROMPT.md and write the plan files described in your instructions.\n\n"
+            f"Files in the project right now:\n{project_listing(proj)}\n{feedback}"
+        )
+        res = run_agent("planner", proj, prompt)
+        enforce(proj, "planner")
+        if res["timed_out"]:
+            feedback = "\nYour previous attempt ran out of time. Be more concise."
+            continue
+        if res["critical"]:
+            answer = ask(st, f"The planner asks: {res['critical']}",
+                         "Type your answer. Empty Enter: go on with what it assumed.",
+                         night=(NIGHT_PLAN, "the planner went on with its assumptions, written in spec.md"))
+            qa = (f"\n\n## Human answer\nQuestion: {res['critical']}\n"
+                  f"Answer: {answer or 'Go on with your assumptions and write them in spec.md.'}\n")
+            write_agent(proj / "PROMPT.md", qa, append=True)
+            git(proj, "add", "PROMPT.md")
+            git(proj, "commit", "-q", "-m", "human: answer planner question")
+            feedback = ("\nThe human answered your question at the end of PROMPT.md. Update the plan files. "
+                        "Don't ask the same question again.")
+            continue
+        errs = validate_plan(proj)
+        if errs:
+            say("The plan failed validation, sending it back: " + "; ".join(errs[:3]), YELLOW)
+            feedback = "\nYour plan failed validation. Fix exactly these problems:\n" + "\n".join(f"- {e}" for e in errs)
+            continue
+        commit(proj, "factory: plan")
+        if vendor_web(proj):
+            say("Web project: three.js copied into web/vendor/three/ (no CDN in the sandbox).", DIM)
+        tasks = task_files(proj)
+        st["tasks"] = {t.stem: {"title": task_title(t), "status": "pending", "attempts": 0} for t in tasks}
+        st["prompt_hash"] = hashlib.sha256((proj / "PROMPT.md").read_bytes()).hexdigest()
+        save_state(proj.name, st)
+        print()
+        print(c(BOLD, "What the planner understood:"))
+        print((proj / ".factory" / "spec.md").read_text().strip())
+        print()
+        say(f"Plan ready: {len(tasks)} tasks. Going on my own; I'll only stop you for something critical.", GREEN)
+        return True
+    say("The planner couldn't produce a valid plan. Check PROMPT.md and run again.", RED)
+    set_phase(st, "stopped")
+    return False
+
+
+THREE = Path("/opt/vendor/node_modules/three")
+
+
+def vendor_web(proj: Path) -> bool:
+    """A web project gets three.js inside it (web/vendor/three/, addons in addons/), so the page works offline, in
+    the sandbox and on the host, with no CDN. Done by code, not by an agent: the paths must be exact."""
+    dest = proj / "web" / "vendor" / "three"
+    if not web_project(proj) or (dest / "three.module.js").exists() or not THREE.exists():
+        return False
+    rc, out = run(["bash", "-c", f"mkdir -p '{dest}/addons' && cp '{THREE}/build/three.module.js' "
+                   f"'{THREE}/build/three.core.js' '{THREE}/LICENSE' '{dest}/' && cp -r '{THREE}/examples/jsm/.' "
+                   f"'{dest}/addons/'"], user="agent")
+    if rc != 0:
+        say("Couldn't copy three.js into the project: " + tail(out, 3), YELLOW)
+        return False
+    commit(proj, "factory: vendor three.js for the web front end")
+    return True
+
+
+# ---------------------------------------------------------------- tasks
+
+def interactive(proj: Path) -> bool:
+    prompt = proj / "PROMPT.md"
+    return prompt.exists() and "interactiv" in prompt.read_text().lower()
+
+
+def uses_testkit(proj: Path, module: str = "factory_testkit") -> bool:
+    tests = proj / "tests"
+    return tests.exists() and any(module in f.read_text(errors="replace")
+                                  for f in tests.rglob("*.py") if "_hidden" not in f.parts)
+
+
+# A request that names a browser or a web front end makes a web project: its tests must open it in Chromium.
+WEB_WORDS = re.compile(r"\b(browser|navegador|frontend|front[- ]end|webgl|three\.?js|web ?app|web page|"
+                       r"p[aá]gina web|juego web|web game)\b", re.I)
+
+
+def web_project(proj: Path) -> bool:
+    prompt = proj / "PROMPT.md"
+    return prompt.exists() and bool(WEB_WORDS.search(prompt.read_text()))
+
+
+def write_tests(proj: Path, st: dict, tf: Path) -> str:
+    tid = tf.stem
+    ts = st["tasks"][tid]
+    feedback = ""
+    while True:
+        for _ in range(2):
+            set_phase(st, f"writing tests for {tid}")
+            ts["status"] = "tests"
+            res = run_agent("tester", proj,
+                            f"Write the tests for this task. Task file: .factory/tasks/{tf.name}\n\n{tf.read_text()}\n{feedback}")
+            if res["critical"]:
+                said = ask(st, "The test writer asks: " + res["critical"], "Type your answer.",
+                           night=(NIGHT_GO_ON, "the test writer went on with its best reading of the task"))
+                feedback = f"\n{said}" if said == NIGHT_GO_ON else f"\nThe human answered: {said}"
+                continue
+            enforce(proj, "tester")
+            suspects = [proj / p for p in changed_paths(proj) if p.startswith("tests/")]
+            hdir = proj / ".factory" / "hidden"
+            suspects += [f for f in hdir.rglob("*") if f.is_file()] if hdir.exists() else []
+            loops = recursive_tests([f for f in suspects if f.is_file()])
+            if loops:
+                ts["last_gate"] = "a test runs the test suite and calls itself"
+                act(c(RED, f"\n   stopped: {', '.join(loops)} runs pytest or the checks from inside a test, which calls itself forever"))
+                feedback = ("\nThese test files run the test suite, pytest or a .factory script from inside a test: "
+                            f"{', '.join(loops)}. That calls itself forever and crashes the sandbox. Remove those tests "
+                            "and test the program's behavior directly: call its functions, or run `python3 -m <package>` with input.")
+                continue
+            stash_hidden(proj, tid)
+            hidden = stored_hidden(proj, tid)
+            visible = [p for p in changed_paths(proj) if p.startswith("tests/")]
+            missing, why = [], []
+            if not visible:
+                missing.append("You didn't write any test file in tests/. Write them.")
+                why.append("no visible tests")
+            if hidden < 2:
+                missing.append("You wrote fewer than 2 hidden tests. Write 3 to 6 hidden tests in .factory/hidden/ with "
+                               "different inputs and edge cases than the visible ones.")
+                why.append(f"{hidden} hidden test(s) stored, at least 2 needed")
+            if interactive(proj) and not uses_testkit(proj):
+                missing.append("PROMPT.md asks for an interactive program, and no test in tests/ checks that it answers "
+                               "each command before the next one is sent. Add at least one test that uses "
+                               "`from factory_testkit import Repl` (see your instructions).")
+                why.append("no interactive test")
+            if web_project(proj) and not uses_testkit(proj, "factory_testkit.web"):
+                missing.append("PROMPT.md asks for a web program, and no test in tests/ opens it in the browser. Add at "
+                               "least one test that uses `from factory_testkit.web import Server, browser`: start the "
+                               "server, open the page, check the state the page exposes and that `b.errors` is empty, "
+                               "and save a screenshot with `b.shot(page, name)` (see your instructions).")
+                why.append("no browser test")
+            ts["hidden"] = hidden
+            if missing and not visible and (res.get("timed_out") or res.get("over_budget")):
+                stopped = "its time limit" if res.get("timed_out") else "its tool or context budget"
+                why.append(f"stopped by {stopped} before writing")
+                missing.append(f"Your last round was stopped by {stopped} before you wrote any test file, so all of "
+                               "it was lost. This round, write both test files within your first 6 tool calls, then "
+                               "run them and improve them.")
+            if missing and res.get("out_of_tokens"):
+                missing.append(f"Pi cut your last round off {res['out_of_tokens']} time(s) for running out of "
+                               "output tokens, so it counted as no tests: write the test files first, in few large "
+                               "writes, and don't re-derive the whole task in your head")
+            if missing:
+                ts["last_gate"] = "; ".join(why)
+                feedback = "\nFix all of this, and keep the tests you already wrote:\n" + "\n".join(f"- {m}" for m in missing)
+                continue
+            lok, lout = gate_lint(proj)
+            gate_line("tests pass the linter", lok)
+            if not lok:
+                ts["last_gate"] = "the tests don't pass the linter"
+                feedback = ("\nYour tests don't pass `bash .factory/lint.sh`. The coder can't touch tests, so they "
+                            f"must be clean. Fix your test files:\n```\n{lout}\n```")
+                continue
+            ok, _ = gate_checks(proj)
+            gate_line("red before implementing (checks.sh must fail)", not ok)
+            if ok:
+                ts["last_gate"] = "the tests pass with nothing implemented"
+                feedback = ("\nYour visible tests pass although the feature doesn't exist yet, so they don't test "
+                            "the new behavior. Rewrite them so they fail until the task is implemented.")
+                continue
+            if hidden:
+                hok, _ = gate_hidden(proj, tid)
+                gate_line("hidden tests red before implementing", not hok)
+                if hok:
+                    feedback = ("\nYour hidden tests pass although the feature doesn't exist yet. "
+                                "Rewrite them in .factory/hidden/ so they test the new behavior.")
+                    continue
+            issues = audit_tests(proj, st, tf, visible, hidden_text(proj, tid))
+            if issues:
+                ts["last_gate"] = "tests contradict PROMPT.md"
+                restore_hidden(proj, tid)
+                feedback = ("\nA separate auditor compared your tests with PROMPT.md and found these contradictions "
+                            "(each quote was checked word by word in the request). PROMPT.md is the truth: fix these "
+                            "tests, visible ones in tests/ and hidden ones in .factory/hidden/ (they are back there), "
+                            "and keep the rest:\n" + "\n".join(issues))
+                continue
+            ts["tests_commit"] = commit(proj, f"tests {tid}")
+            save_state(proj.name, st)
+            say(f"Tests for {tid}: {len(visible)} visible file(s) and {ts['hidden']} hidden, red as they should be.", GREEN)
+            return "ok"
+        reason = ts.get("last_gate", "unknown reason")
+        retry = (f"Night mode retry: the last attempts left no valid tests because of this: {reason}. Fix exactly "
+                 "that first.", "the test writer got one more round, with the reason")
+        answer = ask(st, f"The test writer made 2 attempts for {tid} and left no valid tests ({reason}).",
+                     "Type a letter and Enter: r = retry, s = skip this task, q = stop. "
+                     "Or type a hint for the test writer.", on_eof="q", night=night_pick(ts, retry), ts=ts)
+        if answer.lower() in ("s", "skip"):
+            return "skip"
+        if answer.lower() in ("q", "stop"):
+            return "stop"
+        feedback = f"\nHuman hint: {answer}" if answer and answer.lower() != "r" else ""
+
+
+def coder_prompt(tf: Path, attempt: int, feedback: str, failing: str) -> str:
+    return (
+        f"Implement this task. Task file: .factory/tasks/{tf.name}\n\n{tf.read_text()}\n\n"
+        f"Attempt {attempt} of {MAX_ATTEMPTS}. Each attempt starts with a fresh context; the code from earlier "
+        "attempts is still in the files.\n"
+        f"{feedback}\n\n"
+        f"Current output of `bash .factory/checks.sh` (last lines):\n```\n{failing}\n```\n"
+        "If a check fails because of a problem inside tests/ that you can't fix from your files, "
+        "end with STATUS: CRITICAL and explain it."
+    )
+
+
+def review_prompt(task_text: str, diff: str, limit: int) -> str:
+    d = diff if len(diff) < limit else diff[:limit] + "\n[diff truncated]"
+    return (f"Review this change.\n\nTask:\n{task_text}\n\n"
+            f"Diff against the commit where the tests were written:\n```diff\n{d}\n```\n\n"
+            "Gates already passed: checks.sh and the hidden tests.")
+
+
+def judge_event(text: str) -> None:
+    """Tell the report once per run, not once per task, when the same thing keeps happening."""
+    st = _RUN.get("st")
+    if st and not any(e.get("kind") == "judge" and e.get("text") == text for e in st.get("events", [])):
+        event(st, "judge", text)
+
+
+def review(proj: Path, task_text: str, diff: str) -> tuple[str, str, str]:
+    """(verdict, text, who judged). Claude first; the local reviewer when Claude can't. An error from Claude is not
+    retried (Claude Code already retries the API itself); an answer without a verdict gets one more try."""
+    if judge_token():
+        why = ""
+        for _ in range(2):
+            res = run_judge(proj, review_prompt(task_text, diff, 150000))
+            m = re.search(r"VERDICT:\s*(PASS|FAIL)", res["text"] or "")
+            if m:
+                return m.group(1), res["text"], "Claude"
+            why = res["error"] or "no readable verdict"
+            if res["error"]:
+                break
+        act(c(YELLOW, f"\n   Claude couldn't judge this change ({why}); the local reviewer does"))
+        judge_event(f"Claude couldn't judge a change ({why}): the local model reviewed it")
+    elif JUDGE == "claude":
+        judge_event("no Claude token in docker/secrets/claude-token: the local model reviewed every change")
+    prompt = review_prompt(task_text, diff, 24000)
+    for _ in range(2):
+        res = run_agent("reviewer", proj, prompt)
+        m = re.search(r"VERDICT:\s*(PASS|FAIL)", res["text"] or "")
+        if m:
+            return m.group(1), res["text"], "the local reviewer"
+    act(c(YELLOW, "\n   the reviewer gave no readable verdict; going on because the gates passed"))
+    return "PASS", "", "the local reviewer"
+
+
+def log_review(proj: Path, tid: str, verdict: str, text: str, who: str = "the reviewer") -> None:
+    ideas = re.findall(r"CHECK IDEA:\s*(.+)", text)
+    path = sdir(proj.name) / "ideas.md"
+    with open(path, "a", encoding="utf-8") as f:
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+        if verdict == "FAIL":
+            body = "\n".join(ln for ln in text.splitlines() if ln.strip().startswith(("-", "*")))
+            f.write(f"\n### {stamp} · {tid} · rejected by {who}\n{body}\n")
+        for idea in ideas:
+            f.write(f"- [{stamp} · {tid}] {idea.strip()}\n")
+
+
+def save_failed(proj: Path, tid: str, base: str, attempt: int) -> None:
+    git(proj, "add", "-A")
+    _, patch = git(proj, "diff", "--cached", base)
+    git(proj, "reset", "-q")
+    if patch.strip():
+        write_agent(proj / ".factory" / "failed" / f"{tid}-attempt{attempt}.patch", patch)
+
+
+def redo_tests(proj: Path, st: dict, tf: Path) -> str:
+    ts = st["tasks"][tf.stem]
+    reset_to(proj, ts["tests_commit"])
+    git(proj, "reset", "-q", "--hard", "HEAD~1")
+    shutil.rmtree(holdout_dir(proj, tf.stem), ignore_errors=True)
+    ts.pop("tests_commit", None)
+    ts["attempts"] = 0
+    ts["hidden"] = 0
+    save_state(proj.name, st)
+    return do_task(proj, st, tf)
+
+
+def fix_tests(proj: Path, st: dict, tf: Path, evidence: str) -> str:
+    """The tests may be wrong: the test writer checks the claim and fixes them if needed. The code is kept."""
+    tid = tf.stem
+    ts = st["tasks"][tid]
+    hd = holdout_dir(proj, tid)
+    if hd.exists():
+        shutil.copytree(hd, proj / ".factory" / "hidden", dirs_exist_ok=True)
+        run(["chown", "-R", "agent:agent", str(proj / ".factory" / "hidden")])
+    ts["test_reviews"] = ts.get("test_reviews", 0) + 1
+    set_phase(st, f"reviewing the tests of {tid}")
+    keep = {p: (proj / p).read_bytes() for p in changed_paths(proj)
+            if not inside(p, "tests/") and not inside(p, ".factory/") and (proj / p).is_file()}
+    res = run_agent("tester", proj, (
+        f"The tests for this task may be wrong or contradict each other.\n\n"
+        f"Task file: .factory/tasks/{tf.name}\n\n{tf.read_text()}\n\nThe evidence:\n{evidence}\n\n"
+        "Check the claim against the task's Acceptance and PROMPT.md. Your earlier hidden tests are back in "
+        ".factory/hidden/ so you can review them too. If a test is wrong, fix it (visible ones in tests/, hidden "
+        "ones in .factory/hidden/). If the tests are right and the coder is wrong, change nothing and explain why "
+        "in 2 to 4 lines. Don't write implementation code."))
+    enforce(proj, "tester")
+    for rel, data in keep.items():
+        target = proj / rel
+        write_agent(target, "")
+        target.write_bytes(data)
+        own(target)
+    changed = [p for p in changed_paths(proj) if p.startswith("tests/")]
+    loops = recursive_tests([proj / p for p in changed if (proj / p).is_file()])
+    if loops:
+        for p in changed:
+            git(proj, "checkout", "HEAD", "--", p)
+        stash_hidden(proj, tid)
+        return "The test writer's fix ran the test suite from a test and was discarded. Keep working on the task."
+    stash_hidden(proj, tid)
+    lok, _ = gate_lint(proj)
+    if not lok:
+        for p in changed:
+            git(proj, "checkout", "HEAD", "--", p)
+        return "The test writer's fix didn't pass the linter and was discarded. Keep working on the task."
+    if changed:
+        git(proj, "add", "--", *changed)
+        git(proj, "commit", "-q", "-m", f"tests {tid}: fixed after review")
+        _, sha = git(proj, "rev-parse", "HEAD")
+        ts["tests_commit"] = sha.strip()
+        save_state(proj.name, st)
+        say(f"The test writer fixed {len(changed)} test file(s) of {tid}.", GREEN)
+    else:
+        say(f"The test writer reviewed the tests of {tid} and says they are right.", YELLOW)
+    return ("The test writer reviewed the tests. Its answer:\n" + (res["text"] or "(no answer)")
+            + ("\nThe tests were updated." if changed else "\nThe tests were not changed."))
+
+
+def do_task(proj: Path, st: dict, tf: Path) -> str:
+    tid = tf.stem
+    ts = st["tasks"][tid]
+    t0 = time.time()
+    st["current"] = tid
+    if not ts.get("tests_commit"):
+        r = write_tests(proj, st, tf)
+        if r == "skip":
+            ts["status"] = "skipped"
+            save_state(proj.name, st)
+            return "next"
+        if r == "stop":
+            return "stop"
+    base = ts["tests_commit"]
+    feedback = ""
+    while True:
+        while ts["attempts"] < MAX_ATTEMPTS:
+            ts["attempts"] += 1
+            ts["attempts_total"] = ts.get("attempts_total", 0) + 1
+            ts["status"] = "coding"
+            set_phase(st, f"coding {tid} (attempt {ts['attempts']}/{MAX_ATTEMPTS})")
+            _, failing = gate_checks(proj)
+            res = run_agent("coder", proj, coder_prompt(tf, ts["attempts"], feedback, tail(failing, 60)))
+            reverted = enforce(proj, "coder")
+            note = (f"You changed protected files and those changes were reverted: {', '.join(reverted[:8])}. "
+                    "Solve the task in the files you own.\n") if reverted else ""
+            if res["tests_wrong"]:
+                ts["attempts"] -= 1
+                if ts.get("disputes", 0) == 0:
+                    ts["disputes"] = 1
+                    say(f"The coder says the tests of {tid} are wrong. Sending them to the test writer with the evidence.", YELLOW)
+                    feedback = note + fix_tests(proj, st, tf, "The coder's report:\n" + res["tests_wrong"])
+                    continue
+                answer = ask(st, f"The coder insists the tests of {tid} are wrong: {res['tests_wrong'][:300]}",
+                             "Type a letter and Enter: t = rewrite the tests from scratch, s = skip, q = stop. "
+                             "Or type who is right and why, and the coder gets it.", on_eof="q",
+                             night=night_pick(ts, ("t", "the tests of the task were rewritten from scratch")), ts=ts)
+                low = answer.lower()
+                if low in ("s", "skip"):
+                    reset_to(proj, base)
+                    ts["status"] = "skipped"
+                    save_state(proj.name, st)
+                    return "next"
+                if low in ("q", "stop"):
+                    return "stop"
+                if low == "t":
+                    return redo_tests(proj, st, tf)
+                feedback = note + f"The human reviewed the dispute and says: {answer}"
+                continue
+            budget_note = ""
+            if res["over_budget"]:
+                budget_note = (
+                    f"Your previous attempt ran out of budget ({ROLE['coder']['max_tools']} tool calls or "
+                    f"{CTX_LIMIT:,} tokens of context) and was stopped. Work more directly: read the failing output, "
+                    "fix the cause, run the checks. If the tests themselves are wrong, don't keep verifying: end with "
+                    "STATUS: TESTS_WRONG: <which tests, the exact input, and why they can't pass>.\n")
+            elif res.get("out_of_tokens"):
+                budget_note = (
+                    f"Pi cut you off {res['out_of_tokens']} time(s) in your previous attempt for running out of "
+                    "output tokens: only what you had already written to files survived. Spend fewer tokens on "
+                    "reasoning and more on files: write the code early, in few large writes, and run the program "
+                    "to see what it does instead of re-deriving its behaviour turn by turn in your head.\n")
+            if res["critical"]:
+                answer = ask(st, f"The coder stopped on {tid} and asks: {res['critical']}",
+                             "Type a letter and Enter: t = rewrite the tests, s = skip, q = stop. "
+                             "Or type the answer or a hint for the coder.", on_eof="q",
+                             night=night_pick(ts, (NIGHT_GO_ON, "the coder went on with its best reading of the task")),
+                             ts=ts)
+                ts["attempts"] -= 1
+                if answer.lower() in ("s", "skip"):
+                    reset_to(proj, base)
+                    ts["status"] = "skipped"
+                    save_state(proj.name, st)
+                    return "next"
+                if answer.lower() in ("q", "stop"):
+                    return "stop"
+                if answer.lower() == "t":
+                    return redo_tests(proj, st, tf)
+                feedback = note + (answer if answer == NIGHT_GO_ON else f"Human hint: {answer}")
+                continue
+
+            set_phase(st, f"gates for {tid}")
+            ok, out = gate_checks(proj)
+            gate_line("checks.sh", ok)
+            if not ok:
+                failing = sorted(set(re.findall(r"^FAILED (\S+)", out, re.M)))
+                act(c(DIM, "\n" + tail(out, 15)))
+                save_failed(proj, tid, base, ts["attempts"])
+                before = ts.get("last_failing", [])
+                repeated = set(failing) & set(before)
+                if persistent_failures(failing, before) and ts.get("disputes", 0) == 0:
+                    ts["disputes"] = 1
+                    ts["attempts"] -= 1
+                    ts["last_failing"] = []
+                    say(f"The coder failed twice in a row on the same tests of {tid}. The test writer reviews them first.", YELLOW)
+                    feedback = note + budget_note + fix_tests(proj, st, tf, (
+                        "The coder failed twice in a row on mostly the same tests, so they may be wrong. "
+                        f"Tests that failed both times: {', '.join(sorted(repeated))}\nOutput of checks.sh:\n{tail(out, 60)}"))
+                    continue
+                ts["last_failing"] = failing
+                ts["last_gate"] = ("ran out of budget" if (res["over_budget"] or res.get("out_of_tokens"))
+                                   else "checks.sh red")
+                feedback = note + budget_note + f"`bash .factory/checks.sh` failed after your attempt. Fix the cause:\n```\n{tail(out, 60)}\n```"
+                continue
+            hok, hout = gate_hidden(proj, tid)
+            gate_line("hidden tests", hok)
+            if hok is False:
+                ts["last_gate"] = "hidden tests red"
+                act(c(DIM, "\n(for you only, the coder doesn't see this)\n" + tail(hout, 15)))
+                if ts.get("hidden_audits", 0) < 2:
+                    ts["hidden_audits"] = ts.get("hidden_audits", 0) + 1
+                    issues = audit_tests(proj, st, tf, [], hidden_text(proj, tid), failure=tail(hout, 60))
+                    if issues:
+                        save_failed(proj, tid, base, ts["attempts"])
+                        ts["attempts"] -= 1
+                        say(f"The auditor says hidden tests of {tid} contradict PROMPT.md. The test writer fixes them first.", YELLOW)
+                        feedback = note + fix_tests(proj, st, tf, (
+                            "The hidden tests failed and a separate auditor found that they contradict PROMPT.md "
+                            "(each quote was checked word by word in the request):\n" + "\n".join(issues)
+                            + f"\nOutput of the hidden tests:\n{tail(hout, 40)}"))
+                        continue
+                feedback = note + (
+                    "The visible checks pass, but the hidden acceptance tests failed. Their output is withheld on "
+                    "purpose. Re-read the Goal and Acceptance and make the behavior correct for every valid input, "
+                    "including edge cases: empty input, boundaries, invalid input. Don't special-case the visible tests.")
+                save_failed(proj, tid, base, ts["attempts"])
+                continue
+
+            set_phase(st, f"reviewing {tid}")
+            git(proj, "add", "-A")
+            _, diff = git(proj, "diff", "--cached", base)
+            verdict, text, who = review(proj, tf.read_text(), diff)
+            log_review(proj, tid, verdict, text, who)
+            gate_line(f"review by {who} {verdict}", verdict == "PASS")
+            if verdict == "FAIL":
+                ts["last_gate"] = f"rejected by {who}"
+                feedback = note + "A reviewer rejected the change. Fix these problems:\n" + text
+                continue
+
+            commit(proj, f"task {tid}: {ts['title']}")
+            ts["status"] = "done"
+            ts["secs"] = int(time.time() - t0)
+            save_state(proj.name, st)
+            say(f"✓ {tid} done in {fmt_secs(ts['secs'])} ({ts['attempts']} attempt(s)).", GREEN)
+            return "next"
+
+        ts["status"] = "blocked"
+        save_state(proj.name, st)
+        answer = ask(st, f"{tid} didn't pass in {MAX_ATTEMPTS} attempts. Last failure: {ts.get('last_gate', '?')}.",
+                     "Type a letter and Enter: d = the test writer reviews the tests (the code is kept; "
+                     "you can add your diagnosis: d <text>), r = retry, t = rewrite the tests from scratch, "
+                     "s = skip, q = stop. Or type a hint for the coder. Failed attempts are in .factory/failed/",
+                     on_eof="q", ts=ts,
+                     night=night_pick(ts, ("d", "the test writer reviewed the tests (code kept), then 3 more attempts")))
+        low = answer.lower()
+        if low == "d" or low.startswith("d "):
+            _, out = gate_checks(proj)
+            hok, hout = gate_hidden(proj, tid)
+            if hok is False:
+                out += "\n\nOutput of the hidden tests (the coder never saw it):\n" + tail(hout, 40)
+            ts["attempts"] = 0
+            human = answer[2:].strip()
+            feedback = fix_tests(proj, st, tf, "The human asks you to review these tests: the coder couldn't make "
+                                 f"them pass in {MAX_ATTEMPTS} attempts."
+                                 + (f"\nThe human's diagnosis, take it seriously: {human}" if human else "")
+                                 + f"\nOutput of checks.sh:\n{tail(out, 60)}")
+            continue
+        if low in ("s", "skip"):
+            reset_to(proj, base)
+            ts["status"] = "skipped"
+            save_state(proj.name, st)
+            return "next"
+        if low in ("q", "stop"):
+            return "stop"
+        if low == "t":
+            return redo_tests(proj, st, tf)
+        ts["attempts"] = 0
+        if answer and low != "r":
+            write_agent(tf, f"\n## Human hint\n- {answer}\n", append=True)
+            git(proj, "add", str(tf.relative_to(proj)))
+            git(proj, "commit", "-q", "-m", f"human: hint for {tid}")
+            feedback = f"Human hint: {answer}"
+
+
+# ---------------------------------------------------------------- commands
+
+def project(name: str) -> Path:
+    proj = WORK / name
+    if not (proj / ".git").exists():
+        sys.exit(c(RED, f"There is no project '{name}'. Create it with: factory new {name}"))
+    return proj
+
+
+def recover_interrupted(proj: Path, st: dict, prev_phase: str) -> None:
+    """A run cut while planning or writing tests leaves half-written files: keep them as a patch, start clean."""
+    stuck = [tid for tid, t in st.get("tasks", {}).items() if t.get("status") == "tests" and not t.get("tests_commit")]
+    planning = not st.get("tasks") and prev_phase.startswith("cut")
+    pending = [p for p in changed_paths(proj) if p != "PROMPT.md"]
+    if not (stuck or planning) or not pending:
+        return
+    prompt = (proj / "PROMPT.md").read_bytes()
+    git(proj, "add", "-A")
+    _, patch = git(proj, "diff", "--cached", "HEAD")
+    git(proj, "reset", "-q", "--hard", "HEAD")
+    git(proj, "clean", "-fdq")
+    run(["rm", "-rf", ".factory/hidden"], cwd=proj, user="agent")
+    if (proj / "PROMPT.md").read_bytes() != prompt:
+        write_agent(proj / "PROMPT.md", prompt.decode())
+    name = f"interrupted-{datetime.now():%Y%m%d-%H%M%S}.patch"
+    write_agent(proj / ".factory" / "failed" / name, patch)
+    where = f"writing the tests of {stuck[0]}" if stuck else "planning"
+    say(f"The previous run was cut while {where}. I saved what was there in .factory/failed/{name} and that part starts over.", YELLOW)
+
+
+def ensure_branch(proj: Path, st: dict) -> None:
+    pending = changed_paths(proj)
+    busy = any(t.get("status") in ("coding", "tests", "blocked") for t in st.get("tasks", {}).values())
+    if pending and not busy:
+        commit(proj, "human: edits before run")
+    elif "PROMPT.md" in pending:
+        git(proj, "add", "PROMPT.md")
+        git(proj, "commit", "-q", "-m", "human: edit PROMPT.md")
+    rc, _ = git(proj, "rev-parse", "--verify", "--quiet", BRANCH)
+    git(proj, "checkout", "-q", BRANCH) if rc == 0 else git(proj, "checkout", "-q", "-b", BRANCH)
+
+
+def take_lock(name: str) -> Path:
+    lock = sdir(name) / "run.lock"
+    if lock.exists():
+        try:
+            pid = int(lock.read_text())
+            os.kill(pid, 0)
+            sys.exit(c(RED, f"A run of '{name}' is already going (pid {pid})."))
+        except (ValueError, ProcessLookupError):
+            pass
+    lock.write_text(str(os.getpid()))
+    return lock
+
+
+def cmd_run(name: str) -> None:
+    proj = project(name)
+    lock = take_lock(name)
+    st: dict = {"project": name}
+    try:
+        st = load_state(name) or st
+        prev_phase = str(st.get("phase", ""))
+        st.update({"project": name, "mode": MODE, "question": None, "night": NIGHT, "events": [],
+                   "started": time.time(), "ended": None, "current": None, "model": MODEL,
+                   "judge": judge_label()})
+        st.setdefault("first_started", st["started"])
+        st.setdefault("tasks", {})
+        _RUN["st"] = st
+        set_phase(st, "starting")
+        night = f" · night mode (questions wait {QUESTION_TIMEOUT // 60} min)" if NIGHT else ""
+        say(f"Run of {name} · {MODE} mode · model {MODEL}{night}", BOLD)
+        say(f"Reviews by: {st['judge']}", DIM)
+        if not llm_alive() and wait_for_model("doesn't answer") == "gone":
+            say("The model didn't come back. Start its server and run again.", RED)
+            event(st, "stop", "the model wasn't answering when the run started")
+            set_phase(st, "stopped: the model didn't answer")
+            return
+        recover_interrupted(proj, st, prev_phase)
+        ensure_branch(proj, st)
+        prompt_hash = hashlib.sha256((proj / "PROMPT.md").read_bytes()).hexdigest()
+        if not task_files(proj) or not st.get("tasks"):
+            if not plan(proj, st):
+                return
+        elif st.get("prompt_hash") != prompt_hash:
+            answer = ask(st, "PROMPT.md changed since the last plan.",
+                         "[Enter] plan again · [c] continue with the current plan", on_eof="c",
+                         night=("c", "kept the current plan"))
+            if answer.lower() != "c":
+                run(["rm", "-rf", ".factory/tasks"], cwd=proj, user="agent")
+                commit(proj, "factory: drop old plan")
+                st["tasks"] = {}
+                if not plan(proj, st):
+                    return
+        for tf in task_files(proj):
+            ts = st["tasks"].setdefault(tf.stem, {"title": task_title(tf), "status": "pending", "attempts": 0})
+            if ts["status"] in ("done", "skipped"):
+                continue
+            t_task = time.time()
+            outcome = do_task(proj, st, tf)
+            if ts["status"] == "skipped" and not ts.get("secs"):
+                ts["secs"] = int(time.time() - t_task)
+                save_state(name, st)
+            if outcome == "stop":
+                event(st, "stop", f"stopped at {tf.stem} by your answer")
+                set_phase(st, "stopped by you")
+                say(f"Stopped. Resume with: factory run {name}", YELLOW)
+                return
+        tasks = st["tasks"].values()
+        done = sum(t["status"] == "done" for t in tasks)
+        skipped = sum(t["status"] == "skipped" for t in tasks)
+        st["current"] = None
+        set_phase(st, "done")
+        say(f"Done: {done} task(s) done, {skipped} skipped. This run took {fmt_secs(time.time() - st['started'])}; "
+            f"the project, {fmt_secs(time.time() - st['first_started'])} since its first run.", GREEN)
+        say(f"Everything is on the '{BRANCH}' branch. Try it with: factory try {name}. If you like it: factory merge {name}", GREEN)
+    except ModelGone as gone:
+        st["current"] = None
+        event(st, "stop", str(gone))
+        set_phase(st, "stopped: the model didn't come back (resume with factory run)")
+        say(f"Stopped: {gone}. Nothing was lost; resume with: factory run {name}", RED)
+    except KeyboardInterrupt:
+        st["current"] = None
+        set_phase(st, "stopped by you")
+        say(f"\nCut with Ctrl+C. Resume with: factory run {name}", YELLOW)
+    finally:
+        lock.unlink(missing_ok=True)
+        _RUN.pop("st", None)
+        if st.get("started"):
+            st["ended"] = time.time()
+            save_state(name, st)
+            write_report(name, st)
+            if NIGHT:
+                print()
+                print(render_report(name, st))
+
+
+def cmd_new(name: str, request: str | None = None) -> None:
+    if not re.match(r"^[a-z0-9][a-z0-9_-]{0,40}$", name):
+        sys.exit(c(RED, "Invalid name: use lowercase letters, digits, hyphen or underscore."))
+    proj = WORK / name
+    if proj.exists():
+        sys.exit(c(RED, f"{proj} already exists."))
+    run(["mkdir", "-p", str(proj)], user="agent")
+    if request:
+        src = Path(request) if Path(request).is_absolute() else Path.cwd() / request
+        if not src.is_file():
+            sys.exit(c(RED, f"Can't find the request file {src}."))
+        text = src.read_text()
+    else:
+        text = TEMPLATE.read_text()
+    write_agent(proj / "PROMPT.md", text)
+    write_agent(proj / ".gitignore", GITIGNORE)
+    git(proj, "init", "-q", "-b", "main")
+    commit(proj, "initial request")
+    sdir(name)
+    if request:
+        print(c(GREEN, f"Project {name} created with your request. Starting."))
+        cmd_run(name)
+        return
+    print(c(DIM, "Opening the request. Save with Ctrl+S, quit with Ctrl+Q."))
+    time.sleep(1.2)
+    subprocess.call(as_user("agent", ["micro", "PROMPT.md"], {"TERM": os.environ.get("TERM", "xterm-256color")}), cwd=proj)
+    commit(proj, "request")
+    try:
+        go = input("Start now? [Y/n] ").strip().lower()
+    except EOFError:
+        go = "n"
+    if go in ("", "y", "yes", "s", "si", "sí"):
+        cmd_run(name)
+    else:
+        print(f"Whenever you want: factory run {name}")
+
+
+def cmd_merge(name: str) -> None:
+    proj = project(name)
+    if changed_paths(proj):
+        sys.exit(c(RED, "The project has uncommitted changes; sort them out first."))
+    git(proj, "checkout", "-q", "main")
+    rc, out = git(proj, "merge", "--no-ff", "-q", "-m", f"merge {BRANCH}", BRANCH)
+    git(proj, "checkout", "-q", BRANCH)
+    print(c(GREEN, "Merged into main.") if rc == 0 else c(RED, out))
+
+
+def cmd_try(name: str) -> None:
+    """Run the project's program here, inside the sandbox, as the agent user."""
+    proj = project(name)
+    pkgs = sorted(d.name for d in proj.iterdir() if (d / "__main__.py").exists())
+    if pkgs:
+        cmd = ["python3", "-B", "-m", pkgs[0]]
+    elif (proj / "main.py").exists():
+        cmd = ["python3", "-B", "main.py"]
+    else:
+        sys.exit(c(YELLOW, f"Don't know how to start {name}: no package with __main__.py and no main.py. "
+                           "See the commands section of .factory/spec.md."))
+    print(c(DIM, f"Starting {name} ({' '.join(cmd[1:])}). To leave, use the program's own exit command or Ctrl+D.\n"), flush=True)
+    os.chdir(proj)
+    full = as_user("agent", cmd, {"TERM": os.environ.get("TERM", "xterm-256color")}, root=proj)
+    os.execvp(full[0], full)
+
+
+def cmd_chat(name: str) -> None:
+    proj = project(name)
+    os.chdir(proj)
+    cmd = as_user("agent", ["pi"], {"TERM": os.environ.get("TERM", "xterm-256color"), "PI_OFFLINE": "1"}, root=proj)
+    os.execvp(cmd[0], cmd)
+
+
+def cmd_ideas(name: str) -> None:
+    p = STATE / name / "ideas.md"
+    print(p.read_text() if p.exists() else "No check ideas or reviewer rejections for this project yet.")
+    print(c(DIM, "\nAn idea that keeps coming back should become a real check (a lint rule or a test), not another written rule."))
+
+
+def render_report(name: str, st: dict) -> str:
+    """The morning report: what the last run did, in plain words, from the state alone (no model)."""
+    if not st.get("started"):
+        return f"{name} has never run."
+    hm = lambda t: datetime.fromtimestamp(t).strftime("%H:%M")  # noqa: E731
+    # a run with no end time (cut): its last state update is the closest
+    start, end = st["started"], st.get("ended") or st.get("updated") or time.time()
+    kind = "night run" if st.get("night") else "run"
+    tasks = st.get("tasks", {})
+    count = lambda s: sum(t.get("status") == s for t in tasks.values())  # noqa: E731
+    done, skipped = count("done"), count("skipped")
+    left = len(tasks) - done - skipped
+    out = [f"Report of the last {kind} of {name} · {datetime.fromtimestamp(start):%Y-%m-%d}",
+           f"{hm(start)} → {hm(end)} ({fmt_secs(end - start)}) · model {st.get('model', MODEL)}"
+           + (f" · reviews by {st['judge']}" if st.get("judge") else ""),
+           f"Result: {done} of {len(tasks)} task(s) done, {skipped} skipped, {left} not done. "
+           f"Ended as: {st.get('phase', '?')}", ""]
+    if tasks:
+        out.append("Tasks")
+        for tid, t in tasks.items():
+            s = t.get("status", "pending")
+            mark = {"done": "✓", "skipped": "↷", "blocked": "✗"}.get(s, "·")
+            bits = [s]
+            if t.get("secs"):
+                bits.append(fmt_secs(t["secs"]))
+            n = t.get("attempts_total") or t.get("attempts")
+            if n:
+                bits.append(f"{n} coder attempt(s)")
+            if t.get("test_reviews"):
+                bits.append(f"tests reviewed {t['test_reviews']}x")
+            if s in ("skipped", "blocked") and t.get("last_gate"):
+                bits.append(f"last failure: {t['last_gate']}")
+            out.append(f" {mark} {tid[:34]:<34} {' · '.join(bits)}")
+        out.append("")
+    labels = {"night": "Decisions taken for you (nobody answered)", "model": "Model",
+              "judge": "Reviews Claude couldn't do (the local model did them)", "stop": "Why it stopped"}
+    for kind_ in ("night", "model", "judge", "stop"):
+        evs = [e for e in st.get("events", []) if e.get("kind") == kind_]
+        if evs:
+            out.append(labels[kind_])
+            out += [f" - {hm(e['t'])} · {e['text']}" for e in evs]
+            out.append("")
+    ideas = STATE / name / "ideas.md"
+    n_ideas = sum(1 for ln in ideas.read_text().splitlines() if ln.startswith("- [")) if ideas.exists() else 0
+    out.append(f"Next: factory try {name} · failed attempts in projects/{name}/.factory/failed/"
+               + (f" · factory ideas {name} ({n_ideas} reviewer notes)" if n_ideas else "")
+               + f" · factory merge {name} when you like it")
+    return "\n".join(out)
+
+
+def write_report(name: str, st: dict) -> None:
+    p = sdir(name) / "report.md"
+    p.write_text(render_report(name, st) + "\n", encoding="utf-8")
+    os.chmod(p, 0o600)
+
+
+def cmd_report(name: str) -> None:
+    project(name)
+    print(render_report(name, load_state(name)))
+
+
+def cmd_night(name: str) -> None:
+    global NIGHT
+    NIGHT = True
+    cmd_run(name)
+
+
+def cmd_list() -> None:
+    names = sorted(p.name for p in WORK.iterdir() if (p / ".git").exists()) if WORK.exists() else []
+    if not names:
+        print("No projects yet. Start with: factory new <name>")
+    for n in names:
+        st = load_state(n)
+        done = sum(t.get("status") == "done" for t in st.get("tasks", {}).values())
+        total = len(st.get("tasks", {}))
+        print(f"  {n:<24} {st.get('phase', 'never run'):<34} {done}/{total} tasks")
+
+
+def cmd_judge() -> None:
+    """Who reviews each task, and one short live request to Claude through the same path the runs use."""
+    print(f"Reviews by: {judge_label()}")
+    token = judge_token()
+    if not token:
+        if JUDGE == "claude":
+            print("To let Claude judge: on the host run ./set-judge-token.sh (it saves the token from "
+                  "`claude setup-token` in docker/secrets/claude-token).")
+        return
+    tag, t0 = uuid.uuid4().hex, time.time()
+    try:
+        p = subprocess.run(judge_cmd("Answer with exactly one word: OK"), input="Say OK.", cwd="/tmp",
+                           env=judge_env(token, tag), capture_output=True, text=True, timeout=180)
+        res = judge_result(p.stdout.splitlines())
+        if res["error"] == "Claude gave no answer" and p.stderr.strip():
+            res["error"] = " ".join(tail(p.stderr, 3).split())[:200]
+    except subprocess.TimeoutExpired:
+        res = {"text": "", "error": "no answer in 3 min"}
+    finally:
+        reap(tag, ("judge",))
+    if res["text"].strip():
+        print(c(GREEN, f"Claude answers ({fmt_secs(time.time() - t0)}): {res['text'].strip()[:60]}"))
+    else:
+        print(c(RED, f"Claude didn't answer: {res['error']}"))
+        print("Runs will use the local reviewer until this works.")
+
+
+def cmd_selftest() -> None:
+    os.execvp("python3", ["python3", str(SELFTEST)])
+
+
+def llm_alive() -> bool:
+    try:
+        with urllib.request.urlopen(LLM + "/models", timeout=3) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+ICON = {"done": c(GREEN, "✓"), "skipped": c(DIM, "↷"), "blocked": c(RED, "✗"),
+        "coding": c(YELLOW, "▶"), "tests": c(CYAN, "▶"), "pending": c(DIM, "·")}
+
+
+def render_board(llm_ok: bool | None) -> str:
+    now = datetime.now().strftime("%H:%M:%S")
+    mode = "online" if MODE == "online" else "sealed"
+    model = c(GREEN, "connected") if llm_ok else c(RED, "not answering")
+    out = [f"{c(BOLD, 'FACTORY')}  {mode}  ·  model {model}   {c(DIM, now)}", c(DIM, f"Reviews by {judge_label()}"), ""]
+    states = [(p.parent.name, load_state(p.parent.name)) for p in STATE.glob("*/state.json")]
+    states = [s for s in states if s[1] and (WORK / s[0] / ".git").exists()]
+    if not states:
+        out += ["No runs yet.", "", "In the pane below:", "  factory new <name>"]
+        return "\n".join(out) + "\n"
+    states.sort(key=lambda s: s[1].get("updated", 0), reverse=True)
+    name, st = states[0]
+    elapsed = fmt_secs(time.time() - st.get("started", time.time()))
+    night = "  ·  night mode" if st.get("night") else ""
+    out.append(f"Project {c(BOLD, name)}  ·  branch {BRANCH}  ·  {elapsed}{night}")
+    out.append(f"Status: {st.get('phase', '?')}")
+    if st.get("question"):
+        wait = f" (night mode: {QUESTION_TIMEOUT // 60} min, then I go on)" if st.get("night") else ""
+        out += ["", c(YELLOW, f"⚠ I need you in the pane below{wait}:"), c(YELLOW, "  " + st["question"])]
+    elif st.get("ended") and st.get("events"):
+        out += ["", c(CYAN, f"What the last run did, and what it decided for you: factory report {name}")]
+    out.append("")
+    for tid, t in st.get("tasks", {}).items():
+        icon = ICON.get(t.get("status"), "·")
+        extra = ""
+        if t.get("status") == "done":
+            extra = c(DIM, f"{fmt_secs(t.get('secs', 0))} · {t.get('attempts')} attempt(s)")
+        elif t.get("status") in ("coding", "blocked"):
+            extra = c(DIM, f"attempt {t.get('attempts')}/{MAX_ATTEMPTS} · {t.get('last_gate', '')}")
+        out.append(f" {icon} {tid[:34]:<34} {extra}")
+    ideas = STATE / name / "ideas.md"
+    if ideas.exists():
+        n = sum(1 for ln in ideas.read_text().splitlines() if ln.startswith("- ["))
+        if n:
+            out += ["", c(DIM, f"Check ideas from the reviewer: {n}  (factory ideas {name})")]
+    others = [s for s in states[1:4]]
+    if others:
+        out += ["", c(DIM, "Others: " + ", ".join(f"{n} ({s.get('phase', '?')})" for n, s in others))]
+    return "\n".join(out) + "\n"
+
+
+def cmd_board() -> None:
+    llm_ok, last = None, 0.0
+    try:
+        while True:
+            if time.time() - last > 10:
+                llm_ok, last = llm_alive(), time.time()
+            sys.stdout.write("\033[H\033[2J" + render_board(llm_ok))
+            sys.stdout.flush()
+            time.sleep(2)
+    except KeyboardInterrupt:
+        pass
+
+
+def cmd_watch() -> None:
+    ACTIVITY.touch(exist_ok=True)
+    print(c(DIM, "The agents working live: what they think (grey), what they write, and every tool they use.\n"))
+    os.execvp("tail", ["tail", "-n", "300", "-F", str(ACTIVITY)])
+
+
+HELP = f"""Commands:
+  factory new <name>             create a project and open the request so you write it
+  factory new <name> <file.md>   same, with a request you already wrote; starts right away
+  factory run <name>             read the request, plan and build it task by task (resumes where it stopped)
+  factory night <name>           same, unattended: a question waits {QUESTION_TIMEOUT // 60} min, then a safe answer is taken
+                                 (one second chance per stuck task, then skip it) and the run goes on
+  factory report <name>          what the last run did: tasks, decisions taken for you, model outages
+  factory list                   your projects and their status
+  factory try <name>             start the project's program so you can use it
+  factory ideas <name>           reviewer rejections and ideas for new checks
+  factory merge <name>           move the 'factory' branch into main once you like it
+  factory chat <name>            open Pi to talk with the model inside the project
+  factory selftest               run the factory's own mechanical tests
+  factory judge                  who reviews each task, and a live check that Claude answers
+  factory board | watch          the status and live activity panes (already open)
+
+How it works: planner (thinks) → test writer → coder → gates (lint, types, tests,
+hidden tests) → review by Claude (the local model if Claude can't). Up to 3 attempts per task. It only stops you for something critical.
+Leave the screen without stopping anything: Ctrl+B, then D."""
+
+
+def main() -> None:
+    args = sys.argv[1:]
+    cmd = args[0] if args else "help"
+    needs_name = {"new": cmd_new, "run": cmd_run, "night": cmd_night, "report": cmd_report, "merge": cmd_merge,
+                  "chat": cmd_chat, "ideas": cmd_ideas, "try": cmd_try}
+    if cmd in needs_name:
+        if len(args) < 2:
+            sys.exit(f"Usage: factory {cmd} <name>")
+        if cmd == "new" and len(args) > 2:
+            cmd_new(args[1], args[2])
+        else:
+            needs_name[cmd](args[1])
+    elif cmd == "list":
+        cmd_list()
+    elif cmd == "board":
+        cmd_board()
+    elif cmd == "watch":
+        cmd_watch()
+    elif cmd == "selftest":
+        cmd_selftest()
+    elif cmd == "judge":
+        cmd_judge()
+    else:
+        print(HELP)
+
+
+if __name__ == "__main__":
+    if os.geteuid() != 0:
+        sys.exit("factory runs inside the container as root.")
+    main()

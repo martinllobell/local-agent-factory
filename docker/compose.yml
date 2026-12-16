@@ -1,0 +1,91 @@
+name: factory
+
+# Sealed by default: the factory container sits on an internal network with no
+# route out. It can reach two relays and nothing else:
+#  - "llm", a one-port relay to the model server on the host (port 1234 by default,
+#    or FACTORY_LLM_UPSTREAM from docker/.env: any OpenAI-compatible server);
+#  - "anthropic", a one-port relay to api.anthropic.com:443 for the judge (Claude).
+#    TLS goes end to end through it: the factory resolves api.anthropic.com to the
+#    relay's fixed address (extra_hosts), so the certificate still matches.
+# See ../docs/ARCHITECTURE.md before changing anything here.
+
+services:
+  llm:
+    image: factory:1
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    entrypoint: ["socat", "TCP-LISTEN:1234,fork,reuseaddr", "TCP:${FACTORY_LLM_UPSTREAM:-host.docker.internal:1234}"]
+    user: "65534:65534"
+    networks: [sealed, egress]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"  # Docker Desktop has this name; plain Linux needs it spelled out
+    read_only: true
+    cap_drop: [ALL]
+    restart: unless-stopped
+
+  anthropic:
+    image: factory:1
+    entrypoint: ["socat", "TCP-LISTEN:443,fork,reuseaddr", "TCP:api.anthropic.com:443"]
+    user: "65534:65534"
+    networks:
+      sealed:
+        ipv4_address: 10.77.0.10
+      egress: {}
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0
+    read_only: true
+    cap_drop: [ALL]
+    restart: unless-stopped
+
+  factory:
+    image: factory:1
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    hostname: factory
+    init: true
+    command: ["serve"]
+    networks: [sealed]
+    depends_on: [llm, anthropic]
+    extra_hosts:
+      - "api.anthropic.com:10.77.0.10"
+    environment:
+      FACTORY_LLM: http://llm:1234/v1
+      FACTORY_MODEL: ${FACTORY_MODEL:-qwen3.6-35b-a3b}
+      FACTORY_MODE: sealed
+      FACTORY_TIME_SCALE: ${FACTORY_TIME_SCALE:-1}
+      # Night mode: minutes a question waits for you before the safe answer; minutes any run waits for the model.
+      FACTORY_QUESTION_TIMEOUT: ${FACTORY_QUESTION_TIMEOUT:-10}
+      FACTORY_MODEL_WAIT: ${FACTORY_MODEL_WAIT:-30}
+      # The judge: who reviews each task. claude (default; needs docker/secrets/claude-token) or local.
+      FACTORY_JUDGE: ${FACTORY_JUDGE:-claude}
+      FACTORY_JUDGE_MODEL: ${FACTORY_JUDGE_MODEL:-claude-opus-5-5}
+      FACTORY_JUDGE_EFFORT: ${FACTORY_JUDGE_EFFORT:-high}
+    volumes:
+      - ../projects:/work
+      - ../core:/opt/factory:ro
+      - state:/state
+      # The judge's token. Mounted under /root, which agents can't enter; never put it in "environment" above.
+      - ./secrets:/root/secrets:ro
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 8g
+    shm_size: 1g  # Chromium (browser tests) keeps shared memory in /dev/shm; Docker's default 64 MB crashes it
+    pids_limit: 1024
+    cpus: 8
+    stdin_open: true
+    tty: true
+    restart: unless-stopped
+
+volumes:
+  state: {}
+
+networks:
+  sealed:
+    internal: true
+    ipam:
+      config:
+        # Fixed addresses (the anthropic relay) live below .128; Docker hands out the rest from ip_range.
+        - subnet: 10.77.0.0/24
+          ip_range: 10.77.0.128/25
+  egress: {}

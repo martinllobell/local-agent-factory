@@ -1,0 +1,25 @@
+[ -f /etc/bash.bashrc ] && . /etc/bash.bashrc
+cd /work
+PS1='\[\e[38;5;214m\]factory\[\e[0m\]:\w\$ '
+if [ "${FACTORY_MODE:-sealed}" = "online" ]; then
+  mode="online (internet on)"
+else
+  mode="sealed (only the model and Claude's API are reachable)"
+fi
+cat <<BANNER
+
+  Factory ready. Mode: $mode
+
+  factory new <name>      create a project and write its request
+  factory run <name>      read the request, plan and build it
+  factory list            your projects
+  factory try <name>      use the program it built
+  factory ideas <name>    checks the reviewer proposed
+  factory judge           who reviews (Claude or the local model)
+  factory chat <name>     talk with the model inside the project
+  factory help
+
+  Your projects are in projects/ on the host.
+  Leave without stopping anything: Ctrl+B, then D.   Zoom a pane: Ctrl+B, then Z.
+
+BANNER

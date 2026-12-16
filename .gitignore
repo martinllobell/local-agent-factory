@@ -1,0 +1,22 @@
+# Machine-local state and secrets
+projects/
+docker/.env
+docker/secrets/
+.env
+*.log
+watchdog.status
+
+# Pipelines: run state and the example's throwaway repository
+pipelines/*/state/
+pipelines/repo-tasks/example/.work/
+tools/hillclimb/runs/
+
+# Python and Node
+__pycache__/
+*.pyc
+.venv*/
+.ruff_cache/
+node_modules/
+
+# Your own model profiles
+pipelines/repo-tasks/models/*.local.toml

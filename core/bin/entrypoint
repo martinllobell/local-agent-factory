@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+prepare() {
+  mkdir -p /state /var/gate
+  chmod 711 /state
+  chown gate:gate /var/gate && chmod 700 /var/gate
+  # The judge's home holds its Claude Code state; /root holds its token (secrets/): agents can enter neither.
+  mkdir -p /var/judge && chown judge:judge /var/judge && chmod 700 /var/judge
+  chmod 700 /root
+  touch /state/activity.log && chmod 600 /state/activity.log
+  /opt/factory/bin/pi-config
+  # A fresh container means no run survived: drop stale locks and say so on the board.
+  rm -f /state/*/run.lock
+  for f in /state/*/state.json; do
+    [ -f "$f" ] || continue
+    phase=$(jq -r '.phase // ""' "$f")
+    case "$phase" in done|stopped*|cut*|"") ;;
+      *) jq '.phase = "cut: the sandbox restarted (resume with factory run)" | .question = null' "$f" > "$f.tmp" && mv "$f.tmp" "$f" && chmod 600 "$f" ;;
+    esac
+  done
+}
+
+case "${1:-serve}" in
+  serve)
+    prepare
+    echo "factory: ready, waiting for connections"
+    exec sleep infinity
+    ;;
+  *)
+    prepare
+    exec "$@"
+    ;;
+esac

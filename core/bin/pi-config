@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Writes Pi's config for the agent user from the container environment.
+# Thinking levels go to the server as reasoning_effort. Some model templates know low, medium and high; others only
+# know off ("none") or full, and there any level other than off means full thinking.
+# The provider is called "lmstudio" here and in bin/factory for historical reasons: it is only a label, any
+# OpenAI-compatible server works.
+set -euo pipefail
+dir=/home/agent/.pi/agent
+mkdir -p "$dir"
+model="${FACTORY_MODEL:-qwen3.6-35b-a3b}"
+llm="${FACTORY_LLM:-http://llm:1234/v1}"
+# Qwen4 on llama.cpp has no "medium": its template takes low, high or xhigh and answers 400 to anything else
+# (the test writer and the coder think at medium and died at once). Medium goes as high there.
+medium=medium
+case "$model" in qwen4*) medium=high ;; esac
+
+jq -n --arg url "$llm" --arg id "$model" --arg medium "$medium" '{
+  providers: {
+    lmstudio: {
+      baseUrl: $url,
+      api: "openai-completions",
+      apiKey: "lmstudio",
+      compat: { supportsDeveloperRole: false, supportsReasoningEffort: true, maxTokensField: "max_tokens" },
+      models: [{
+        id: $id,
+        name: "Local model",
+        reasoning: true,
+        contextWindow: 65536,
+        maxTokens: 19000,  # 16384 was too little for high thinking: writers and coders got cut off mid-answer
+                           # (stopReason length, Pi exits 0). 19k keeps 46k+19k inside the window; Pi clamps the
+                           # output to what fits when the context is fuller, and the factory sees the cutoff.
+        thinkingLevelMap: { off: "none", minimal: null, low: "low", medium: $medium, high: "high", xhigh: null }
+      }]
+    }
+  }
+}' > "$dir/models.json"
+
+jq -n --arg id "$model" '{
+  defaultProvider: "lmstudio",
+  defaultModel: $id,
+  defaultThinkingLevel: "off",
+  quietStartup: true,
+  shellCommandPrefix: "ulimit -S -v 4194304; echo 1000 > /proc/self/oom_score_adj 2>/dev/null",
+  enableInstallTelemetry: false,
+  compaction: { enabled: true, reserveTokens: 8192, keepRecentTokens: 12000 }
+}' > "$dir/settings.json"
+
+chown -R agent:agent /home/agent/.pi

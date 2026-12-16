@@ -1,0 +1,5 @@
+services:
+  factory:
+    networks: [sealed, egress]
+    environment:
+      FACTORY_MODE: online
