@@ -1,0 +1,20 @@
+# Model profile: the only file with model settings. Copy it to models/<name>.local.toml (gitignored) and point
+# paths.model at your copy. See docs/local-models.md for how these values were chosen.
+
+base_url = "http://127.0.0.1:8080/v1"   # any OpenAI-compatible server
+model = "qwen-35b-a3b"                  # the id the server expects
+# api_key_env = "MY_SERVER_KEY"         # name of an environment variable, never the key itself
+
+context_tokens = 65536                  # what the server was started with
+max_output_tokens = 16384
+
+thinking = "low"                        # the level the coder uses; one of the names below
+time_limit_s = 1500                     # per attempt
+attempts = 3
+
+# Pi's level -> the value sent to the server as reasoning_effort. List only what your model's template accepts:
+# some refuse "medium" with HTTP 400. The start check catches a wrong value before any attempt is spent.
+[thinking_levels]
+off = "none"
+low = "low"
+high = "high"

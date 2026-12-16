@@ -1,0 +1,40 @@
+# A complete configuration for the pipeline in ../. Paths are relative to this file.
+
+[paths]
+repo = ".work/repo"               # the git repository the model edits (here, the throwaway copy setup.sh makes)
+tasks = "tasks"                   # <id>-<slug>.md files
+hidden = "hidden"                 # hidden/<id>/ holds that task's hidden tests; must be outside the repository
+state = ".work/state"             # logs, attempts, failed patches; must be outside the repository
+model = "../models/example.toml"  # the only place with model settings
+
+[files]
+# The outer limit. Each task's "Files" list narrows it; a task that lists anything else is refused.
+allow = ["timebox/", "tests/"]
+deny = ["tests/_hidden/"]
+
+[prompt]
+context = ["AGENTS.md"]           # files of the repository every prompt includes
+
+[run]
+agent = "pi"                      # "pi" is built in: Pi with file tools, the path guard and the check tool
+gate_timeout_s = 60
+# setup = "npm ci"                # run once in each measuring copy (--eval), for dependencies git doesn't track
+
+# A stand-in for the model: it copies the reference solution. It shows and tests the pipeline without a model.
+[agents.scripted]
+command = ["python3", "{config_dir}/scripted_agent.py", "{config_dir}/solutions/{task_id}"]
+uses_model = false
+
+# [gates.<scope>]: name = command, run in order from the repository's root. A task names its scope.
+[gates.python]
+compile = "python3 -m compileall -q timebox tests"
+unit-tests = "python3 -m unittest discover -s tests -t ."
+
+# What the coder's `check` tool runs. Without this table it runs every gate of the scope; use it to leave slow ones out.
+[check]
+python = ["compile", "unit-tests"]
+
+[hidden_tests]
+copy_to = "tests/_hidden"
+command = "python3 -m unittest discover -s tests/_hidden"
+# show = "AssertionError"         # output lines matching this regex reach the coder; without it, only pass or fail
