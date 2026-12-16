@@ -1,0 +1,27 @@
+# An experiment setup, wired to the repo-tasks example. Paths are relative to this file, which is also the runner's
+# working directory. Three cases are far too few to decide anything: `decide` refuses them (min_cases). Copy this
+# file and point it at your own tasks.
+
+cases = "example-cases.json"
+split = "runs/example/split.json"     # keep your own next to your setup file, under git
+runs = "runs/example"
+ledger = "runs/example/ledger.jsonl"  # the same: commit your real ledger
+
+reps = 3             # runs per case and variant
+test_fraction = 0.5  # share of cases kept out of sight
+seed = 1
+z = 1.96             # how many standard errors a gain must beat
+min_cases = 8        # per split
+
+# {case}, {base}, {logs} and {out} are filled in. The runner must exit 0 or 1 and write {out}; any other exit code
+# means "no result" (configuration error, model down) and stops the run instead of scoring it.
+runner = ["python3", "../../pipelines/repo-tasks/run_task.py", "{case}", "--config", "../../pipelines/repo-tasks/example/factory.toml",
+          "--eval", "--base", "{base}", "--attempts", "1", "--logs", "{logs}", "--out", "{out}"]
+
+# What an experiment may change, one idea at a time.
+levers = ["../../pipelines/repo-tasks/prompts", "../../pipelines/repo-tasks/pi"]
+
+# What must be identical in every run that is compared: cases, gates, hidden tests, runner, model profile.
+harness = ["example-cases.json", "../../pipelines/repo-tasks/run_task.py", "../../pipelines/repo-tasks/model_profile.py",
+           "../../pipelines/repo-tasks/models/example.toml", "../../pipelines/repo-tasks/example/factory.toml",
+           "../../pipelines/repo-tasks/example/tasks", "../../pipelines/repo-tasks/example/hidden"]

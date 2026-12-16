@@ -1,0 +1,5 @@
+[
+ {"id": "01", "group": "library", "base": "base-01"},
+ {"id": "02", "group": "library", "base": "base-02"},
+ {"id": "03", "group": "command", "base": "base-03"}
+]
