@@ -1,0 +1,45 @@
+name: CI
+
+# Only what works without a model, Docker or secrets. The container's self-test is run by hand: see CONTRIBUTING.md.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Compile every Python file
+        run: |
+          python -m compileall -q core pipelines scripts tests tools
+          python -c "import ast, pathlib; ast.parse(pathlib.Path('core/bin/factory').read_text(encoding='utf-8'))"
+      - name: Unit tests
+        run: python -m unittest discover -s tests
+
+  shell:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell scripts
+        run: |
+          scripts="start.sh set-judge-token.sh scripts/night-watchdog.sh pipelines/repo-tasks/example/setup.sh
+                   core/bin/attach core/bin/chromium core/bin/entrypoint core/bin/pi-config"
+          for f in $scripts; do bash -n "$f"; done
+          shellcheck --severity=warning $scripts
