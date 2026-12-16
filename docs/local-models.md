@@ -66,6 +66,22 @@ The last one cost a run: every step failed at once and it looked like the model'
 once before starting, with the level in the profile. If the server refuses it, you get a configuration error and no attempt
 is spent.
 
+### Sample data hides server errors
+
+An app built by tasks like these passed every check with sample data. Connected to its real server, with an empty
+database, it showed six errors: it asked for more rows than the server allows, deleted rows kept counting, two equal
+entries counted as one, two currencies were added together, the first start could crash, and a rejected upload was
+reported as already loaded.
+
+If a task touches the connection between an app and a server, its check has to run the real client against the real
+server. Make sure that check fails on the version with the errors: one that has never failed proves nothing.
+
+### Leave memory for the rest of the computer
+
+On a PC with 32 GB, the Linux side (model included) took about 22 GB, and the rest of the system ran out. A background
+process was stopped and the overnight queue ended with it. Before an unattended night, close everything else, don't run
+heavy builds at the same time, and measure free memory with the model loaded.
+
 ### Passing the checks is not the same as good
 
 Screens passed every check with a generic design. A person, and a stronger model looking at screenshots, saw it. No

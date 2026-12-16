@@ -12,6 +12,8 @@ First public version, taken from a private repository without its history.
 - `tools/hillclimb/`: accepts or rejects a change to a prompt or a tool. Not used with a real model yet.
 - Unit tests, and CI that also builds the container, runs its self-test and checks that the sandbox has no way out.
 
+- `docs/local-models.md`: what one project taught about checks against a real server, and about memory.
+
 Not verified in this version:
 
 - The rewritten runner has been tested with scripted agents and a fake model server, not with a real model.
