@@ -18,11 +18,11 @@ jobs:
       matrix:
         python: ["3.11", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: "22"
       - name: Compile every Python file
@@ -36,7 +36,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Shell scripts
         run: |
           scripts="start.sh set-judge-token.sh scripts/night-watchdog.sh pipelines/repo-tasks/example/setup.sh
@@ -50,7 +50,7 @@ jobs:
     env:
       FACTORY_CPUS: "2"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Build the image and bring the factory up, sealed
         run: |
           mkdir -p projects docker/secrets

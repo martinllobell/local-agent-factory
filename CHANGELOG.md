@@ -10,11 +10,9 @@ First public version, taken from a private repository without its history.
   It comes with a model profile, a check of the model before any attempt, the coder's `check` tool, a scoreboard and an
   example.
 - `tools/hillclimb/`: accepts or rejects a change to a prompt or a tool. Not used with a real model yet.
-- Unit tests and CI for everything that works without a model or Docker.
+- Unit tests, and CI that also builds the container, runs its self-test and checks that the sandbox has no way out.
 
 Not verified in this version:
 
-- The container hasn't been built from this copy, and `factory selftest` hasn't been run on it. `core/` differs from the
-  private version in comments, messages, default values and one unused package removed from the image; the Compose file
-  also gained a host entry for plain Linux.
 - The rewritten runner has been tested with scripted agents and a fake model server, not with a real model.
+- A whole run of `core/` with a real model, from this copy. The private version it comes from has done them.

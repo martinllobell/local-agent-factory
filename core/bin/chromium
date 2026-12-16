@@ -4,6 +4,7 @@
 # runaway test. Chromium reserves far more address space than it uses and dies under that limit (SIGTRAP at start),
 # so this launcher lifts the soft limit for the browser alone. Its real memory still counts
 # against the container's 8 GB, and it inherits oom_score_adj 1000: it is among the first things the kernel kills.
+# shellcheck disable=SC3045  # dash has both options
 ulimit -S -v "$(ulimit -H -v)" 2>/dev/null
 for bin in /opt/ms-playwright/chromium_headless_shell-*/chrome-*/chrome-headless-shell; do
   [ -x "$bin" ] && exec "$bin" "$@"

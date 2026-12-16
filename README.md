@@ -1,4 +1,6 @@
-# agent-factory
+# Local agent factory
+
+[![CI](https://github.com/martinllobell/local-agent-factory/actions/workflows/ci.yml/badge.svg)](https://github.com/martinllobell/local-agent-factory/actions/workflows/ci.yml)
 
 A small software factory for local language models. You write a request or a task file; a model running on your own
 machine writes the tests and the code; plain code decides whether the result is good enough to commit.
